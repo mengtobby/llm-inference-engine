@@ -91,7 +91,7 @@ def causal_mask(q_positions: Tensor, k_positions: Tensor) -> Tensor:
 def gqa_attention(
     q: Tensor, k: Tensor, v: Tensor, q_positions: Tensor, k_positions: Tensor
 ) -> Tensor:
-    """Broadcast KV heads across query groups and apply causal attention."""
+    """Fold query groups into rows to attend without replicating KV heads."""
     if q.ndim != 3 or k.ndim != 3 or v.ndim != 3:
         raise ValueError("q, k and v must have shape [tokens, heads, head_dim]")
     tq, heads, dim = q.shape
@@ -120,12 +120,13 @@ def gqa_attention(
     if tk == 0 or (tq > 0 and not mask.any(dim=-1).all()):
         raise ValueError("each query must have at least one visible key")
     groups = heads // kv_heads
-    qg = q.reshape(tq, kv_heads, groups, dim).permute(1, 2, 0, 3).float()
-    kg = k.permute(1, 0, 2).unsqueeze(1)
-    vg = v.permute(1, 0, 2).unsqueeze(1)
-    scores = (qg @ kg.float().transpose(-1, -2)) * dim**-0.5
+    qg = q.reshape(tq, kv_heads, groups, dim).permute(1, 2, 0, 3)
+    qg = qg.reshape(kv_heads, groups * tq, dim).float()
+    scores = (qg @ k.permute(1, 2, 0).float()) * dim**-0.5
+    scores = scores.reshape(kv_heads, groups, tq, tk)
     probabilities = stable_softmax(scores.masked_fill(~mask, float("-inf")))
-    out = probabilities @ vg.float()
+    out = probabilities.reshape(kv_heads, groups * tq, tk) @ v.permute(1, 0, 2).float()
+    out = out.reshape(kv_heads, groups, tq, dim)
     return out.permute(2, 0, 1, 3).reshape(tq, heads, dim).to(q.dtype)
 
 
