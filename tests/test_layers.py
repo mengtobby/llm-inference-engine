@@ -137,3 +137,15 @@ def test_mlp():
             mlp.down_proj.weight,
         ),
     )
+
+
+def test_attention_does_not_materialize_grouped_kv():
+    torch.manual_seed(5)
+    groups, kv_heads, tokens, dim = 7, 2, 512, 64
+    q = torch.randn(1, groups * kv_heads, dim)
+    k, v = torch.randn(tokens, kv_heads, dim), torch.randn(tokens, kv_heads, dim)
+    with torch.profiler.profile(profile_memory=True) as profile:
+        gqa_attention(q, k, v, torch.tensor([tokens - 1]), torch.arange(tokens))
+    grouped_kv_bytes = groups * k.numel() * k.element_size()
+    allocations = [(event.name, event.cpu_memory_usage) for event in profile.events()]
+    assert all(size < grouped_kv_bytes for _, size in allocations), allocations
