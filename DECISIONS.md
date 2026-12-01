@@ -20,4 +20,112 @@ Consequences: what this commits us to, and what it rules out
 
 ---
 
-_No decisions yet._
+## D-001: Where the code runs
+Status: approved
+Date: 2026-12-01
+Phase: all
+
+Context: The dev machine (Windows, Intel Core Ultra 7, 16 GB RAM) has no NVIDIA GPU. Phases 1–2
+can run on CPU. Phases 3–7 need a GPU (a server under load, a Triton kernel, Nsight profiling, the
+vLLM comparison). Triton does not officially support Windows.
+
+Options:
+- A. Free Colab/Kaggle T4 (16 GB). Free, but sessions time out, a long-running server plus a load
+  generator is awkward, Nsight Compute is often blocked, and the T4 has no fast bf16 (fp16 only).
+- B. A rented Linux GPU (RunPod/Lambda/Vast L4 24 GB, about $0.40–0.80/hr). SSH, long runs, the
+  full profiler, the same setup as industry. Costs about $15–30 for the project if the box is shut
+  down between sessions.
+- C. CPU locally for Phases 1–2, then A or B.
+
+Decision: C, then B. Phases 1–2 on the local CPU in fp32; Phases 3+ on a rented L4.
+
+Why: Generating one token reads every weight once, so decode speed is bounded by memory bandwidth,
+not compute. That effect, and the kernel profiling that proves it (Phase 5), only show up on a real
+GPU with a real profiler. Doing correctness work in fp32 on CPU first keeps debugging exact and free.
+
+Consequences: Code must be device-agnostic from day one (no hard-coded `cuda`). GPU sessions cost
+money, so GPU work is batched into planned sessions.
+
+## D-002: Model
+Status: approved
+Date: 2026-12-01
+Phase: all
+
+Context: The roadmap allows Qwen 0.5B or Llama 3.2 1B.
+
+Options:
+- Qwen2.5-0.5B-Instruct: 24 layers, hidden size 896, 14 query heads : 2 KV heads (7:1 GQA),
+  head dim 64. KV cache per token in bf16 = 24 layers × 2 (K,V) × 2 heads × 64 × 2 B = 12 KB.
+  Open download. Quirks: bias on the Q/K/V projections; 152k vocabulary, so about 136M of 494M
+  parameters are embeddings (tied with the output head).
+- Llama 3.2 1B: 16 layers, hidden size 2048, 32:8 (4:1 GQA). KV cache per token = 32 KB.
+  Gated download (Meta license). Needs the extra "llama3" RoPE frequency-scaling formula.
+
+Decision: Qwen2.5-0.5B-Instruct.
+
+Why: Grouped-query attention lets several query heads share one key/value head, which shrinks the
+KV cache: the per-token, per-request memory a server holds for every request in flight. KV cache
+size, not weights, is what limits how many users fit at once. Qwen's 7:1 ratio makes that clear in
+Phases 4 and 6. The Instruct variant has a chat template with a real system prompt, which prefix
+caching (Phase 6) needs.
+
+Consequences: The forward pass must handle Q/K/V bias and tied embeddings. Results are specific to
+a very small model; we say so in the write-up.
+
+## D-003: What the forward pass is built from
+Status: approved
+Date: 2026-12-01
+Phase: 1+
+
+Options:
+- A. Hand-written PyTorch tensor operations. Triton kernels operate directly on PyTorch tensors;
+  vLLM and SGLang are built this way (PyTorch plus custom kernels).
+- B. NumPy. Most "from scratch", but no GPU path, so a rewrite at Phase 3.
+- C. C++/CUDA (llama.cpp-style). Doesn't fit the schedule and overlaps Project 2.
+
+Decision: A, with rules.
+- Allowed: matmul, elementwise math, softmax, reading weights directly from safetensors files.
+- Forbidden: `transformers` model classes and `F.scaled_dot_product_attention`.
+- `transformers` is used only as the reference oracle in tests.
+
+Why: It keeps every piece of model math visible and written by us, while leaving a direct path to
+GPU and custom kernels later.
+
+Consequences: `transformers` is a test-only dependency.
+
+## D-004: What "logits match Hugging Face" means
+Status: approved
+Date: 2026-12-01
+Phase: 1+
+
+Context: Floating-point addition is not associative, so two correct implementations that sum in a
+different order differ slightly. Bit-exact equality is the wrong bar.
+
+Decision: Three checks, run against the HF oracle on a fixed prompt set:
+1. fp32 on CPU: max absolute logit difference ≤ 1e-4 (catches real bugs: wrong RoPE layout,
+   missing bias, wrong GQA head mapping).
+2. Same argmax token at every position.
+3. Greedy generation of 50 tokens is identical to HF.
+
+In bf16/fp16 on GPU, checks 2–3 stay and the tolerance in check 1 is loosened (to be set then).
+
+Why: Check 1 catches anything structurally wrong; checks 2–3 confirm the model behaves identically
+where it matters. Tests are written first.
+
+Consequences: Every later phase (KV cache, batching, paging, kernel) must keep passing these
+checks, which makes them the project's regression suite.
+
+## D-005: Tooling
+Status: approved
+Date: 2026-12-01
+Phase: all
+
+Decision: Python 3.12 managed with uv (fast, lockfile) and `pyproject.toml`; `src/` layout with
+package `minivllm`; pytest for tests; ruff for lint and format; the PyTorch CPU build locally and
+the CUDA build on the cloud box.
+
+Why: uv's lockfile makes the local and cloud environments reproducible. The src layout makes tests
+import the installed package, not stray files in the working directory.
+
+Consequences: uv must be installed locally (it is not yet). The CPU vs. CUDA torch build differs
+per machine, handled through uv's index configuration.
