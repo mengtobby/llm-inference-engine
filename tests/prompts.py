@@ -13,4 +13,4 @@ LONG = " ".join(
 )
 UNICODE = "naïve café — 日本語のテキスト, emoji 🚀🔥, Ωμέγα, ∑∫√ and Ünïcödé"
 ALL_PROMPTS = {"single": SINGLE, "short": SHORT, "chat": CHAT, "long": LONG, "unicode": UNICODE}
-GREEDY_PROMPTS = {name: text for name, text in ALL_PROMPTS.items() if name != "long"}
+USER_ONLY_MESSAGES = [("user", "What is 2 + 2?")]

@@ -28,4 +28,19 @@ are recorded in [DECISIONS.md](DECISIONS.md).
 
 ## Status
 
-Phase 0: repository set up. No code yet.
+Phase 1 (forward pass) is built and verified against Hugging Face on tiny random Qwen2 checkpoints
+(differences around 1e-6). The real-weight checks (D-004) are written and skip until the
+Qwen2.5-0.5B-Instruct weights are downloaded.
+
+## Development
+
+```bash
+# uv keeps the environment outside OneDrive
+export UV_PROJECT_ENVIRONMENT=C:/Users/mengt/.venvs/minivllm   # PowerShell: $env:UV_PROJECT_ENVIRONMENT=...
+uv sync
+uv run ruff check src tests && uv run pytest -q --cov
+```
+
+To run the real-model tests from a manual download, set `MINIVLLM_MODEL_DIR` to a folder that
+contains `config.json`, `generation_config.json`, `model.safetensors`, `tokenizer.json` and
+`tokenizer_config.json`.

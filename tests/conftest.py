@@ -18,8 +18,8 @@ def pytest_collection_modifyitems(items):
         return
     try:
         resolve_model_dir(local_only=True)
-    except Exception:
-        skip = pytest.mark.skip(reason="real model checkpoint unavailable locally")
+    except Exception as exc:
+        skip = pytest.mark.skip(reason=f"real model checkpoint unavailable locally: {exc}")
         for item in items:
             if item.get_closest_marker("model"):
                 item.add_marker(skip)

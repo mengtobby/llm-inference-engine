@@ -28,12 +28,21 @@ def load_tokenizer(model_dir: str | os.PathLike[str]) -> Tokenizer:
     return Tokenizer(RawTokenizer.from_file(str(Path(model_dir) / "tokenizer.json")))
 
 
+DEFAULT_SYSTEM_PROMPT = "You are Qwen, created by Alibaba Cloud. You are a helpful assistant."
+
+
 def format_chat(messages: Sequence[tuple[str, str]]) -> str:
-    """Serialize messages and open the assistant's next turn."""
+    """Serialize messages in ChatML and open the assistant's next turn.
+
+    Matches Qwen2.5's chat template: when the conversation has no leading system
+    message, the template's default system prompt is inserted first.
+    """
     if not messages:
         raise ValueError("messages must not be empty")
     if any(role not in {"system", "user", "assistant"} for role, _ in messages):
         raise ValueError("roles must be system, user, or assistant")
+    if messages[0][0] != "system":
+        messages = [("system", DEFAULT_SYSTEM_PROMPT), *messages]
     return (
         "".join(f"<|im_start|>{role}\n{content}<|im_end|>\n" for role, content in messages)
         + "<|im_start|>assistant\n"

@@ -213,3 +213,27 @@ Decision:
 
 Risk: fp32 rounding error accumulates over 24 layers and might exceed 1e-4 in check 1. If so,
 the per-layer error growth is shown and the bar is changed only with approval.
+
+## D-011: Tiny random-checkpoint test oracle
+Status: approved
+Date: 2026-12-01
+Phase: 1+
+
+Context: huggingface.co is unreachable from the dev machine, so the real Qwen weights cannot be
+downloaded yet and the D-004 checks on real weights cannot run.
+
+Decision: Add a test layer that builds tiny Qwen2 checkpoints locally with `transformers`
+(random weights, no download), saved in the same safetensors/config format as the real model.
+Every parameter is randomised, including Q/K/V biases and norm weights, so no code path is
+trivially zero or one. Our forward pass is compared with HF on these per layer and on logits
+(≤ 1e-5), argmax, and 20-token greedy decoding, for GQA group sizes 1, 2 and 3, tied and untied.
+Real-model tests are marked `model` and skip (with the reason) until weights are available.
+
+Why: It proves the architecture (RoPE layout, GQA head mapping, biases, tied embeddings, explicit
+positions) now, independent of the network. It does not replace the D-004 checks on real
+weights, which still gate Phase 1.
+
+Consequences: Phase 1 is complete only after the real-model tests pass. Measured on tiny
+models: per-layer and logit differences vs HF ≈ 1e-6; with RoPE deliberately switched to the
+interleaved layout, logits differ by ≈ 2 and argmax agrees on only ≈ 50% of positions, and 8
+tests fail.

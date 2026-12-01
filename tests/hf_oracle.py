@@ -19,13 +19,11 @@ def make_tiny_hf_checkpoint(tmp_dir: Path, seed: int, **overrides: object) -> Pa
         hidden_size=64,
         intermediate_size=96,
         vocab_size=256,
-    )
-    values.update(overrides)
-    config = Qwen2Config(
-        **values,
         rope_parameters={"rope_type": "default", "rope_theta": 1e6},
         max_position_embeddings=256,
     )
+    values.update(overrides)
+    config = Qwen2Config(**values)
     model = Qwen2ForCausalLM(config)
     with torch.no_grad():
         for name, parameter in model.named_parameters():

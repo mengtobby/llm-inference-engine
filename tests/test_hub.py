@@ -23,6 +23,11 @@ def test_download_and_failure(tmp_path, monkeypatch):
         return str(tmp_path)
 
     monkeypatch.setattr(hub, "snapshot_download", download)
+    with pytest.raises(ValueError, match="model.safetensors"):
+        hub.resolve_model_dir(local_only=True)  # partial snapshot is rejected
+    calls.clear()
+    for name in hub.REQUIRED_FILES:
+        (tmp_path / name).touch()
     assert hub.resolve_model_dir(local_only=True) == tmp_path
     assert calls == [
         (

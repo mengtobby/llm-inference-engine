@@ -36,8 +36,9 @@ def test_forward_parity(name, tokenizer, qwen_weights, qwen_config, hf_qwen):
     agreement = (logits.argmax(-1) == expected_logits.argmax(-1)).float().mean().item()
     logger.info("prompt | tokens | max logit diff | worst layer diff | argmax agreement")
     logger.info("%s | %d | %.9g | %.9g | %.6f", name, len(ids), diff, max(diffs), agreement)
-    assert diff <= 1e-4
-    assert agreement == 1.0
+    layer_report = ", ".join(f"L{i}={d:.3g}" for i, d in enumerate(diffs))
+    assert diff <= 1e-4, f"{name}: max logit diff {diff:.3g}; per-layer max diffs: {layer_report}"
+    assert agreement == 1.0, f"{name}: argmax agreement {agreement:.4f}; per-layer: {layer_report}"
 
 
 @pytest.mark.parametrize("name", ALL_PROMPTS)
