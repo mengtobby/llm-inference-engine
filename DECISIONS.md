@@ -129,3 +129,87 @@ import the installed package, not stray files in the working directory.
 
 Consequences: uv must be installed locally (it is not yet). The CPU vs. CUDA torch build differs
 per machine, handled through uv's index configuration.
+
+## D-006: How the model code is organized
+Status: approved
+Date: 2026-12-01
+Phase: 1+
+
+Options:
+- A. `nn.Module` classes shaped like Hugging Face's. Familiar, and device moves and parameter
+  tracking come free, but those features mainly help training (which we don't do) and they hide
+  each step's inputs inside objects.
+- B. Plain functions plus read-only (frozen) weight objects:
+  `forward(weights, config, token_ids, positions) -> logits`.
+
+Decision: B. `positions` is an explicit input.
+
+Why: A naive forward pass assumes token i is at position i. That holds only for one prompt run
+from scratch. With a KV cache (Phase 2) the new query is at position n while cached keys span
+0..n. With continuous batching (Phase 3) every request in a batch is at a different position.
+Making positions an input means RoPE and the causal mask stay correct without a rewrite.
+
+Consequences: Derived tables (RoPE cos/sin) travel inside the weights object, so the signature
+stays as approved.
+
+## D-007: Loading the weights
+Status: approved
+Date: 2026-12-01
+Phase: 1+
+
+Decision: Download with `huggingface_hub`; read `model.safetensors` memory-mapped with
+`safetensors`; upcast bf16 to fp32 on CPU. Read `config.json` and validate it on load (for
+example, query heads divisible by KV heads; unsupported features such as RoPE scaling or sliding
+window are rejected), failing with a clear error. Check every tensor's name and shape; missing or
+unexpected tensors fail loading. The tied embedding matrix is referenced twice (input embedding
+and output head), not copied, which saves 136M parameters (about 0.5 GB in fp32).
+
+Why: A safetensors file is a JSON header plus raw tensor bytes, so it can be memory-mapped and
+cannot run code on load. The older `.bin` format is Python pickle, which can run arbitrary code.
+
+## D-008: RoPE layout
+Status: approved
+Date: 2026-12-01
+Phase: 1+
+
+Context: RoPE rotates pairs of dimensions of q and k by angle position × θ_i, so q·k depends only
+on the distance m − n. Two conventions decide which dimensions pair up: interleaved (GPT-J: 0↔1,
+2↔3, ...) and split-half (GPT-NeoX / HF `rotate_half`: i ↔ i + d/2).
+
+Decision: Split-half, because Qwen's weights were trained with it. θ base = 1,000,000. cos/sin
+tables are precomputed once in fp32 and indexed by the explicit `positions` input.
+
+Why: The wrong layout produces plausible-looking garbage; check 1 of D-004 exists to catch it.
+
+## D-009: Attention and GQA
+Status: approved
+Date: 2026-12-01
+Phase: 1+
+
+Options:
+- A. Copy K/V 7× to make 14 heads (HF's `repeat_kv`). Simple, but 7× the memory traffic.
+- B. Reshape Q to [2 KV heads, 7, ...] and broadcast against K/V, with no copy.
+
+Decision: B. Softmax runs in fp32 and subtracts the row maximum before exponentiating. The causal
+mask compares query positions with key positions instead of using a fixed triangle.
+
+Why: During generation, attention is limited by reading the KV cache from memory. GQA exists to
+read 7× less; copying K/V throws that away. Real kernels (including our Phase 5 Triton kernel)
+work like B. The max-subtraction trick is the basis of FlashAttention's online softmax. The
+position-based mask works unchanged once a KV cache exists.
+
+## D-010: Tokenizer, tests, and setup
+Status: approved
+Date: 2026-12-01
+Phase: 1
+
+Decision:
+- Tokenizer: Hugging Face `tokenizers` (Rust). Writing a BPE tokenizer is out of scope.
+- Tests, written first: (1) each component against HF's version; (2) the output of every layer
+  against HF, so a failure names the layer; (3) the three D-004 checks on 5 fixed prompts
+  (single token, short, chat template with system prompt, ~500 tokens, unusual Unicode).
+- Setup: uv installed via winget; environment at `C:\Users\mengt\.venvs\minivllm` (outside
+  OneDrive) via `UV_PROJECT_ENVIRONMENT`; CPU-only PyTorch on Windows.
+
+Risk: fp32 rounding error accumulates over 24 layers and might exceed 1e-4 in check 1. If so,
+the per-layer error growth is shown and the bar is changed only with approval.
