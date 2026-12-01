@@ -3,7 +3,7 @@ import logging
 import pytest
 import torch
 from hf_oracle import hf_greedy, hf_layer_outputs
-from prompts import ALL_PROMPTS, GREEDY_PROMPTS
+from prompts import ALL_PROMPTS
 
 from minivllm.model import decoder_layer, embed, forward, greedy_generate
 from minivllm.weights import num_parameters
@@ -40,9 +40,9 @@ def test_forward_parity(name, tokenizer, qwen_weights, qwen_config, hf_qwen):
     assert agreement == 1.0
 
 
-@pytest.mark.parametrize("name", GREEDY_PROMPTS)
+@pytest.mark.parametrize("name", ALL_PROMPTS)
 def test_greedy_parity(name, tokenizer, qwen_weights, qwen_config, hf_qwen, stop_ids):
-    ids = tokenizer.encode(GREEDY_PROMPTS[name])
+    ids = tokenizer.encode(ALL_PROMPTS[name])
     assert greedy_generate(qwen_weights, qwen_config, ids, 50, stop_ids) == hf_greedy(
         hf_qwen, ids, 50, stop_ids
     )
