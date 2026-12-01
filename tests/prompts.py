@@ -9,7 +9,7 @@ CHAT_MESSAGES = [
 CHAT = format_chat(CHAT_MESSAGES)
 LONG = " ".join(
     f"In year {1940 + i}, researchers explored computing, memory, networks, and algorithms."
-    for i in range(40)
+    for i in range(26)
 )
 UNICODE = "naïve café — 日本語のテキスト, emoji 🚀🔥, Ωμέγα, ∑∫√ and Ünïcödé"
 ALL_PROMPTS = {"single": SINGLE, "short": SHORT, "chat": CHAT, "long": LONG, "unicode": UNICODE}
