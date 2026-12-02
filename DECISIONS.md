@@ -94,7 +94,7 @@ GPU and custom kernels later.
 Consequences: `transformers` is a test-only dependency.
 
 ## D-004: What "logits match Hugging Face" means
-Status: approved
+Status: approved; check 1 tolerance amended by D-012
 Date: 2026-12-01
 Phase: 1+
 
@@ -237,3 +237,36 @@ Consequences: Phase 1 is complete only after the real-model tests pass. Measured
 models: per-layer and logit differences vs HF ≈ 1e-6; with RoPE deliberately switched to the
 interleaved layout, logits differ by ≈ 2 and argmax agrees on only ≈ 50% of positions, and 8
 tests fail.
+
+## D-012: Logit tolerance for real weights (amends D-004 check 1)
+Status: approved
+Date: 2026-12-02
+Phase: 1+
+
+Context: On the real Qwen weights, checks 2 and 3 pass on all five prompts (same top token at
+every position; identical 50-token greedy output, including the 494-token prompt). Check 1 failed
+on two prompts: max logit difference 1.21e-4 (chat) and 1.49e-4 (unicode) against a 1e-4 bar.
+
+Diagnosis (measured, chat prompt): from layer 2 on, a few hidden values reach ~1,700 ("massive
+activations"). In fp32 the spacing between representable numbers at that size is ~1.2e-4, so our
+2.4e-4 per-layer difference is 2 representable steps (relative error 1.4e-7, the fp32 limit).
+Layer 21 cancels the huge value (catastrophic cancellation), leaving that absolute error on small
+numbers, which then flows into the logits. Our copy-free attention (D-009) sums in a different
+order than HF, so rounding differs. HF's own eager and SDPA implementations differ from each other
+by up to 5.9e-5 on the same prompts. The 1e-4 bar was picked before measuring and ignored the
+magnitudes that set fp32 precision.
+
+Options:
+- A. Absolute logit tolerance 1e-3 (~8 fp32 steps at the ~1,700 scale).
+- B. Tolerance relative to HF's own noise (≤ 4× the HF eager-vs-SDPA gap). Principled but loads
+  the model twice and needs a floor, since that gap can be exactly 0.
+- C. Keep 1e-4 and reproduce HF's summation order exactly. Would mean copying K/V, undoing D-009.
+
+Decision: A. Checks 2 and 3 are unchanged.
+
+Why: The bar is derived from the number format and the measured magnitudes, not tuned to pass.
+Worst observed difference 1.5e-4 leaves ~7x headroom; a real bug (wrong RoPE layout, diff ≈ 2) is
+still caught by ~2,000x; and 1e-3 is 6x below the smallest top-1/top-2 gap seen (0.006), so it
+cannot hide a top-token flip. Lesson: tolerances come from the format and the data, not upfront.
+
+Consequences: In bf16/fp16 on GPU (later phases) the tolerance is re-derived the same way.

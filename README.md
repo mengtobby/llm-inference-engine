@@ -28,9 +28,14 @@ are recorded in [DECISIONS.md](DECISIONS.md).
 
 ## Status
 
-Phase 1 (forward pass) is built and verified against Hugging Face on tiny random Qwen2 checkpoints
-(differences around 1e-6). The real-weight checks (D-004) are written and skip until the
-Qwen2.5-0.5B-Instruct weights are downloaded.
+**Phase 1 (forward pass) is complete.** Our hand-written forward pass for Qwen2.5-0.5B-Instruct
+matches Hugging Face on the real weights, on five test prompts (1 to 494 tokens):
+
+- the same top token at every position;
+- identical 50-token greedy generations;
+- max logit difference 1.5e-4, within the 1e-3 bar derived in D-012 (scores are ~10–30).
+
+Deliberately switching RoPE to the wrong layout makes logits differ by ~2 and fails 8 tests.
 
 ## Development
 

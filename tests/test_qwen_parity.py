@@ -11,6 +11,9 @@ from minivllm.weights import num_parameters
 logger = logging.getLogger(__name__)
 pytestmark = pytest.mark.model
 
+# D-012: ~8 fp32 steps at the ~1,700 scale of Qwen's massive activations (amends D-004's 1e-4).
+LOGIT_ATOL = 1e-3
+
 
 def test_weight_properties(qwen_weights):
     assert qwen_weights.lm_head is qwen_weights.embed
@@ -37,7 +40,7 @@ def test_forward_parity(name, tokenizer, qwen_weights, qwen_config, hf_qwen):
     logger.info("prompt | tokens | max logit diff | worst layer diff | argmax agreement")
     logger.info("%s | %d | %.9g | %.9g | %.6f", name, len(ids), diff, max(diffs), agreement)
     layer_report = ", ".join(f"L{i}={d:.3g}" for i, d in enumerate(diffs))
-    assert diff <= 1e-4, f"{name}: max logit diff {diff:.3g}; per-layer max diffs: {layer_report}"
+    assert diff <= LOGIT_ATOL, f"{name}: max logit diff {diff:.3g}; per-layer: {layer_report}"
     assert agreement == 1.0, f"{name}: argmax agreement {agreement:.4f}; per-layer: {layer_report}"
 
 
