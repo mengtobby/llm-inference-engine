@@ -6,6 +6,7 @@ import torch
 from torch import Tensor
 
 from minivllm.config import ModelConfig
+from minivllm.kv_cache import KVCache
 from minivllm.layers import RopeTables, apply_rope, gqa_attention, linear, rms_norm, swiglu_mlp
 from minivllm.weights import LayerWeights, ModelWeights
 
@@ -16,7 +17,14 @@ def embed(weights: ModelWeights, token_ids: Tensor) -> Tensor:
 
 
 def attention_block(
-    layer: LayerWeights, config: ModelConfig, rope: RopeTables, x: Tensor, positions: Tensor
+    layer: LayerWeights,
+    config: ModelConfig,
+    rope: RopeTables,
+    x: Tensor,
+    positions: Tensor,
+    *,
+    cache: KVCache | None = None,
+    layer_index: int = 0,
 ) -> Tensor:
     """Project, rotate, attend across grouped heads, and project back."""
     tokens = x.shape[0]
@@ -25,16 +33,34 @@ def attention_block(
     v = linear(x, layer.v_w, layer.v_b).view(tokens, config.num_kv_heads, config.head_dim)
     q = apply_rope(q, positions, rope)
     k = apply_rope(k, positions, rope)
-    attended = gqa_attention(q, k, v, positions, positions)
+    k_positions = positions
+    if cache is not None:
+        # Keys are cached after RoPE, so existing keys never need re-rotation.
+        k, v = cache.write(layer_index, k, v)
+        k_positions = torch.arange(cache.length + tokens, device=positions.device)
+    attended = gqa_attention(q, k, v, positions, k_positions)
     return linear(attended.reshape(tokens, -1), layer.o_w)
 
 
 def decoder_layer(
-    layer: LayerWeights, config: ModelConfig, rope: RopeTables, x: Tensor, positions: Tensor
+    layer: LayerWeights,
+    config: ModelConfig,
+    rope: RopeTables,
+    x: Tensor,
+    positions: Tensor,
+    *,
+    cache: KVCache | None = None,
+    layer_index: int = 0,
 ) -> Tensor:
     """Apply pre-normalized attention and SwiGLU residual updates."""
     h = x + attention_block(
-        layer, config, rope, rms_norm(x, layer.input_norm, config.rms_norm_eps), positions
+        layer,
+        config,
+        rope,
+        rms_norm(x, layer.input_norm, config.rms_norm_eps),
+        positions,
+        cache=cache,
+        layer_index=layer_index,
     )
     return h + swiglu_mlp(
         rms_norm(h, layer.post_attn_norm, config.rms_norm_eps),
@@ -53,6 +79,18 @@ def forward(
     weights: ModelWeights, config: ModelConfig, token_ids: Tensor, positions: Tensor
 ) -> Tensor:
     """Compute logits for a single unbatched token sequence."""
+    _validate_inputs(weights, config, token_ids, positions)
+    positions = positions.to(torch.int64)
+    with torch.inference_mode():
+        x = embed(weights, token_ids)
+        for layer in weights.layers:
+            x = decoder_layer(layer, config, weights.rope, x, positions)
+        return final_logits(weights, config, x).float()
+
+
+def _validate_inputs(
+    weights: ModelWeights, config: ModelConfig, token_ids: Tensor, positions: Tensor
+) -> None:
     integer_types = (torch.uint8, torch.int8, torch.int16, torch.int32, torch.int64)
     if token_ids.ndim != 1 or token_ids.dtype not in integer_types or token_ids.numel() == 0:
         raise ValueError("token_ids must be a nonempty one-dimensional integer tensor")
@@ -66,12 +104,60 @@ def forward(
         raise ValueError("token_ids, positions, and weights must share a device")
     if torch.any(token_ids < 0) or torch.any(token_ids >= config.vocab_size):
         raise ValueError("token_ids must be within the vocabulary")
+
+
+def _validate_cache(cache: KVCache, weights: ModelWeights, config: ModelConfig) -> None:
+    expected = (config.num_layers, config.num_kv_heads, config.head_dim)
+    for buffer in (cache.keys, cache.values):
+        if (
+            buffer.ndim != 4
+            or (buffer.shape[0], *buffer.shape[2:]) != expected
+            or buffer.device != weights.embed.device
+            or buffer.dtype != weights.embed.dtype
+        ):
+            raise ValueError("cache shape, device, and dtype must match the model")
+    if cache.keys.shape != cache.values.shape or not 0 <= cache.length <= cache.max_len:
+        raise ValueError("cache buffers and length must be consistent")
+
+
+def forward_with_cache(
+    weights: ModelWeights,
+    config: ModelConfig,
+    token_ids: Tensor,
+    positions: Tensor,
+    cache: KVCache,
+    logit_positions: Tensor | None = None,
+) -> tuple[Tensor, KVCache]:
+    """Process new tokens and return selected logits with an advanced cache value."""
+    _validate_inputs(weights, config, token_ids, positions)
+    _validate_cache(cache, weights, config)
+    count = token_ids.numel()
     positions = positions.to(torch.int64)
+    if not torch.equal(
+        positions, torch.arange(cache.length, cache.length + count, device=positions.device)
+    ):
+        raise ValueError("positions must be consecutive starting at cache.length")
+    if cache.length + count > cache.max_len:
+        raise ValueError("cache is full")
+    if logit_positions is not None and (
+        logit_positions.ndim != 1
+        or logit_positions.dtype != torch.int64
+        or logit_positions.numel() == 0
+        or logit_positions.device != token_ids.device
+        or torch.any(logit_positions < 0)
+        or torch.any(logit_positions >= count)
+    ):
+        raise ValueError("logit_positions must be nonempty int64 indices into new tokens")
     with torch.inference_mode():
         x = embed(weights, token_ids)
-        for layer in weights.layers:
-            x = decoder_layer(layer, config, weights.rope, x, positions)
-        return final_logits(weights, config, x).float()
+        for index, layer in enumerate(weights.layers):
+            x = decoder_layer(
+                layer, config, weights.rope, x, positions, cache=cache, layer_index=index
+            )
+        new_cache = cache.advance(count)
+        if logit_positions is not None:
+            x = x[logit_positions]
+        return final_logits(weights, config, x).float(), new_cache
 
 
 def greedy_generate(

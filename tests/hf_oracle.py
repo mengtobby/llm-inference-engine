@@ -85,3 +85,29 @@ def hf_greedy(
             if token in stop_ids:
                 break
     return generated
+
+
+def hf_generate_greedy(
+    hf_model: PreTrainedModel,
+    prompt_ids: Sequence[int],
+    max_new_tokens: int,
+    stop_ids: Collection[int] = (),
+) -> list[int]:
+    """Generate with explicit greedy settings and the reference KV cache."""
+    from transformers import GenerationConfig
+
+    if max_new_tokens == 0:
+        return []
+    stops = list(stop_ids)
+    config = GenerationConfig(
+        do_sample=False,
+        repetition_penalty=1.0,
+        max_new_tokens=max_new_tokens,
+        eos_token_id=stops or None,
+        pad_token_id=stops[0] if stops else 0,
+    )
+    device = next(hf_model.parameters()).device
+    ids = torch.tensor([list(prompt_ids)], device=device)
+    with torch.inference_mode():
+        output = hf_model.generate(input_ids=ids, generation_config=config)
+    return output[0, ids.shape[1] :].tolist()
