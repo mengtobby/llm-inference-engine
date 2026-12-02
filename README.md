@@ -30,18 +30,23 @@ are recorded in [DECISIONS.md](DECISIONS.md).
 
 ## Status
 
-**Phase 1 (forward pass) is complete.** Our hand-written forward pass for Qwen2.5-0.5B-Instruct
-matches Hugging Face on the real weights, on five test prompts (1 to 494 tokens):
+**Phase 2 (KV cache + sampling) is complete.** With the cache, each new token costs a flat ~62 ms
+on a laptop CPU regardless of text length (the cost of reading the weights once); without it,
+cost grows with the text. Whole-request speedup: 2.8× (16-token prompt), 6.9× (128), 14.9× (512),
+27× per output token at 512. Cached output is identical to the no-cache path and to Hugging Face,
+token for token. Sampling (temperature, top-k, top-p, seeded) and a streaming demo:
 
-- the same top token at every position;
-- identical 50-token greedy generations;
-- max logit difference 1.5e-4, within the 1e-3 bar derived in D-012 (scores are ~10–30).
+```bash
+python -m minivllm.generate "Explain a KV cache in one paragraph."
+```
 
-Deliberately switching RoPE to the wrong layout makes logits differ by ~2 and fails 8 tests.
+**Phase 1 (forward pass) is complete.** The hand-written forward pass matches Hugging Face on the
+real weights (same top token everywhere, identical 50-token greedy output, max logit difference
+1.5e-4 within the 1e-3 bar derived in D-012).
 
-**[docs/phase1.md](docs/phase1.md)** explains Phase 1 end to end: what each part of the model does,
-why our numbers differ from Hugging Face's in the 4th decimal, how fast it is and why
-(memory-bound vs. compute-bound, measured), known limitations, and likely interview questions.
+Plain-language explanations with measurements, limitations and likely interview questions:
+[docs/phase1.md](docs/phase1.md), [docs/phase2.md](docs/phase2.md).
+Benchmark results: [benchmarks/results/phase2.md](benchmarks/results/phase2.md).
 
 ## Development
 

@@ -132,5 +132,19 @@ def to_markdown(rows: Sequence[dict[str, object]]) -> str:
     keys = list(dict.fromkeys(key for row in rows for key in row))
     lines = ["| " + " | ".join(keys) + " |", "| " + " | ".join("---" for _ in keys) + " |"]
     for row in rows:
-        lines.append("| " + " | ".join(str(row.get(key, "")) for key in keys) + " |")
+        cells = (_format_cell(key, row.get(key, "")) for key in keys)
+        lines.append("| " + " | ".join(cells) + " |")
     return "\n".join(lines)
+
+
+def _format_cell(key: str, value: object) -> str:
+    """Round for reading: bytes as MB, speedups to 0.1x, times and rates to 3 figures."""
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return str(value)
+    if key.endswith("_bytes"):
+        return f"{value / 1e6:.2f} MB"
+    if key == "speedup":
+        return f"{value:.1f}x"
+    if isinstance(value, int):
+        return str(value)
+    return f"{value:.3g}" if abs(value) < 100 else f"{value:.0f}"
