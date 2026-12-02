@@ -11,3 +11,5 @@ build/
 # Model weights live in the Hugging Face cache, never in the repo.
 *.safetensors
 *.bin
+.pytest-tmp/
+.test-temp*/
