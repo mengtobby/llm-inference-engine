@@ -270,3 +270,89 @@ still caught by ~2,000x; and 1e-3 is 6x below the smallest top-1/top-2 gap seen 
 cannot hide a top-token flip. Lesson: tolerances come from the format and the data, not upfront.
 
 Consequences: In bf16/fp16 on GPU (later phases) the tolerance is re-derived the same way.
+
+## D-013: KV cache storage
+Status: approved
+Date: 2026-12-02
+Phase: 2
+
+Context: Each generated token adds one token's keys and values (K/V) per layer to the cache.
+
+Options:
+- A. Grow by concatenation (`torch.cat` each step). Simple, but copies the whole cache every step,
+  so total copying grows with the square of the length.
+- B. Preallocate `[layers, max_len, kv_heads, head_dim]` buffers for K and V per request
+  (max_len = prompt + max new tokens), write each new token into the next slot, track a length.
+
+Decision: B.
+
+Why: No copying; it is what engines do before paging. Its weakness (space reserved but never
+used when generation stops early) is exactly what Phase 4 (paged KV cache) fixes, so we measure
+reserved vs. used bytes now as Phase 4's "before".
+
+Consequences: Deliberate, documented exception to the project's immutability rule: the cache's
+buffers are written in place (copying them per step would be option A). Everything else stays
+immutable; the cache object returned after a step is a new value carrying the new length.
+
+## D-014: Cache API
+Status: approved
+Date: 2026-12-02
+Phase: 2
+
+Decision: Keep `forward(...)` unchanged (Phase 1 code and tests untouched). Add
+`forward_with_cache(weights, config, token_ids, positions, cache, logit_positions)` that processes
+only the new tokens, writes their K/V into the cache, attends over cache + new tokens, and returns
+scores for the requested positions plus the updated cache. Prefill = one call with the prompt;
+decode = one call per new token. `logit_positions` selects which tokens get vocabulary scores
+(during generation only the last), removing the ~15% lm_head waste measured in Phase 1.
+
+Why: Prefill and decode are the same operation ("process new tokens, looking back at everything
+before them"). D-006's explicit positions and the separate query/key positions in
+`gqa_attention` make decode a call with q_positions = [n] and k_positions = 0..n.
+
+## D-015: Sampling
+Status: approved
+Date: 2026-12-02
+Phase: 2
+
+Decision: `SamplingParams(temperature, top_k, top_p)`; temperature 0 means greedy (argmax).
+Applied in the HF/vLLM order: temperature, then top-k, then top-p, then sample from the softmax,
+computed in fp32. Randomness from a per-request `torch.Generator` with an explicit seed (same
+seed → same text; independent requests in Phase 3). Repetition penalty is deliberately left out
+(a quality tweak, not infrastructure); it can be added later.
+
+## D-016: Benchmark method
+Status: approved
+Date: 2026-12-02
+Phase: 2+
+
+Decision: Warm-up runs discarded; repeated runs reported as the median; fixed thread count;
+greedy decoding for no-cache vs. cache so both do identical work; machine info (CPU, threads,
+torch version) recorded with every result. Measures: (1) forward time vs. tokens per pass;
+(2) no-cache vs. cache at prompt lengths 16, 128, 512 with 32 new tokens: time to first token,
+time per output token, total, speedup; (3) cache bytes reserved vs. used. Timing helpers live in
+the package (tested); a thin script in `benchmarks/` runs them and saves results. Benchmarks are
+not part of the test suite (slow, noisy).
+
+## D-017: Cache correctness tests
+Status: approved
+Date: 2026-12-02
+Phase: 2
+
+Decision: (1) cached greedy output identical to no-cache greedy / HF greedy, token for token,
+on tiny models (CI) and the real model (all five prompts); (2) at every decode step, cached
+scores match a full no-cache forward of the same text (1e-5 tiny, 1e-3 real per D-012);
+(3) cache overflow raises a clear error; (4) sampling: same seed same output, temperature → 0 is
+greedy, top-k / top-p never pick outside their sets, and empirical frequencies on a tiny
+vocabulary match the probabilities (fixed seed, so not flaky).
+
+## D-018: Demo command
+Status: approved
+Date: 2026-12-02
+Phase: 2
+
+Decision: `python -m minivllm.generate "prompt"`: chat formatting by default (`--raw` to send
+text as-is), streams text as it is generated, then prints time to first token and tokens/s.
+Options: `--max-new-tokens`, `--temperature`, `--top-k`, `--top-p`, `--seed`, `--no-cache`.
+Stops at the model's end-of-answer token. Streaming decodes the full text so far and prints only
+the new complete part, so characters spread over several tokens (emoji, CJK) never print broken.
