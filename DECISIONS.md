@@ -208,7 +208,7 @@ Decision:
 - Tests, written first: (1) each component against HF's version; (2) the output of every layer
   against HF, so a failure names the layer; (3) the three D-004 checks on 5 fixed prompts
   (single token, short, chat template with system prompt, ~500 tokens, unusual Unicode).
-- Setup: uv installed via winget; environment at `C:\Users\mengt\.venvs\minivllm` (outside
+- Setup: uv installed via winget; environment at `~/.venvs/minivllm` (outside
   OneDrive) via `UV_PROJECT_ENVIRONMENT`; CPU-only PyTorch on Windows.
 
 Risk: fp32 rounding error accumulates over 24 layers and might exceed 1e-4 in check 1. If so,
