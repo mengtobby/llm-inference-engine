@@ -1,5 +1,7 @@
 # llm-inference-engine
 
+[![ci](https://github.com/mengtobby/llm-inference-engine/actions/workflows/ci.yml/badge.svg)](https://github.com/mengtobby/llm-inference-engine/actions/workflows/ci.yml)
+
 A small LLM inference engine built from scratch: a hand-written transformer forward pass on real
 weights, then the techniques that production servers (vLLM, TensorRT-LLM, SGLang) rely on: KV
 caching, continuous batching, paged KV memory, a custom Triton attention kernel, and prefix caching.
@@ -37,15 +39,26 @@ matches Hugging Face on the real weights, on five test prompts (1 to 494 tokens)
 
 Deliberately switching RoPE to the wrong layout makes logits differ by ~2 and fails 8 tests.
 
+**[docs/phase1.md](docs/phase1.md)** explains Phase 1 end to end: what each part of the model does,
+why our numbers differ from Hugging Face's in the 4th decimal, how fast it is and why
+(memory-bound vs. compute-bound, measured), known limitations, and likely interview questions.
+
 ## Development
 
 ```bash
-# uv keeps the environment outside OneDrive
-export UV_PROJECT_ENVIRONMENT=C:/Users/mengt/.venvs/minivllm   # PowerShell: $env:UV_PROJECT_ENVIRONMENT=...
-uv sync
-uv run ruff check src tests && uv run pytest -q --cov
+uv sync                                    # Python 3.12 + dependencies (CPU PyTorch on Windows)
+uv run ruff check src tests
+uv run pytest -q --cov                     # real-model tests skip unless the weights are present
+uv run pytest -m model                     # real-model checks (~10 min on CPU; downloads ~1 GB once)
+```
+
+Set `UV_PROJECT_ENVIRONMENT` to keep the virtual environment outside a synced folder (e.g. OneDrive).
 ```
 
 To run the real-model tests from a manual download, set `MINIVLLM_MODEL_DIR` to a folder that
 contains `config.json`, `generation_config.json`, `model.safetensors`, `tokenizer.json` and
 `tokenizer_config.json`.
+
+## License
+
+MIT, see [LICENSE](LICENSE).

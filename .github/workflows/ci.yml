@@ -1,0 +1,35 @@
+# Runs lint and every test that does not need the real model weights, on every push and PR.
+# The real-model tests (marked `model`) skip automatically because the runner has no weights.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+
+      # On Linux the lockfile resolves the large CUDA build of PyTorch (meant for the GPU box).
+      # CI has no GPU, so install the small CPU build first; the project install then reuses it.
+      - name: Install dependencies (CPU-only PyTorch)
+        run: |
+          uv venv --python 3.12
+          uv pip install torch --index-url https://download.pytorch.org/whl/cpu
+          uv pip install -e . --group dev
+
+      - name: Lint
+        run: |
+          .venv/bin/python -m ruff check src tests
+          .venv/bin/python -m ruff format --check src tests
+
+      - name: Test
+        run: .venv/bin/python -m pytest -q --cov --cov-fail-under=80
