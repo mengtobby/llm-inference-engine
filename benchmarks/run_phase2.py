@@ -8,7 +8,7 @@ import torch
 
 from minivllm.benchmark import bench_forward, bench_generation, machine_info, to_markdown
 from minivllm.config import load_config
-from minivllm.hub import resolve_model_dir
+from minivllm.generate import find_model_dir
 from minivllm.weights import load_weights
 
 
@@ -17,11 +17,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--threads", type=int, default=8)
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--quick", action="store_true")
+    parser.add_argument(
+        "--output-dir", type=Path, default=Path(__file__).resolve().parent / "results"
+    )
     args = parser.parse_args(argv)
     if args.threads < 1 or args.repeats < 1:
         parser.error("threads and repeats must be positive")
     torch.set_num_threads(args.threads)
-    directory = resolve_model_dir()
+    directory = find_model_dir()
     config = load_config(directory)
     weights = load_weights(directory, config)
     forward_rows = bench_forward(
@@ -40,7 +43,7 @@ def main(argv: list[str] | None = None) -> int:
         f"{to_markdown(forward_rows)}\n\n## Generation\n\n"
         f"{to_markdown(generation_rows)}\n"
     )
-    output = Path(__file__).resolve().parent / "results"
+    output = args.output_dir
     output.mkdir(parents=True, exist_ok=True)
     (output / "phase2.json").write_text(
         json.dumps(

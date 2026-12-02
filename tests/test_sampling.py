@@ -27,7 +27,7 @@ def test_invalid_parameters(kwargs):
 def test_filter_order_and_immutability():
     logits = torch.tensor([0.5, 0.3, 0.15, 0.05], dtype=torch.float64).log()
     original = logits.clone()
-    result = filter_logits(logits, SamplingParams(top_k=3, top_p=0.8))
+    result = filter_logits(logits, SamplingParams(top_k=3, top_p=0.75))
     assert result.dtype == torch.float32
     assert torch.equal(logits, original)
     assert torch.equal(torch.isfinite(result), torch.tensor([True, True, False, False]))
@@ -77,7 +77,24 @@ def test_top_k_and_top_p_sampling():
     logits = torch.tensor([0.5, 0.3, 0.15, 0.05]).log()
     generator = make_generator(3)
     assert all(sample_next(logits, SamplingParams(top_k=3), generator) < 3 for _ in range(2000))
-    assert all(sample_next(logits, SamplingParams(top_p=0.8), generator) < 2 for _ in range(2000))
+    assert all(sample_next(logits, SamplingParams(top_p=0.75), generator) < 2 for _ in range(2000))
+
+
+def test_temperature_is_applied_before_top_p():
+    # D-015 order. Scaled by T=0.5, token 0 alone holds 86.5% >= 0.8, so only it survives.
+    # Applying top-p to the unscaled logits first would keep tokens 0 and 1 (64% + 24%).
+    logits = torch.tensor([2.0, 1.0, 0.0, -1.0])
+    params = SamplingParams(temperature=0.5, top_p=0.8)
+    kept = torch.isfinite(filter_logits(logits, params))
+    assert torch.equal(kept, torch.tensor([True, False, False, False]))
+    generator = make_generator(11)
+    assert all(sample_next(logits, params, generator) == 0 for _ in range(500))
+
+
+def test_extreme_low_temperature_is_greedy():
+    logits = torch.tensor([0.0, 1.0, 2.0])
+    generator = make_generator(5)
+    assert sample_next(logits, SamplingParams(temperature=1e-39), generator) == 2
 
 
 def test_sampling_distribution():

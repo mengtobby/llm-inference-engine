@@ -109,5 +109,8 @@ def hf_generate_greedy(
     device = next(hf_model.parameters()).device
     ids = torch.tensor([list(prompt_ids)], device=device)
     with torch.inference_mode():
-        output = hf_model.generate(input_ids=ids, generation_config=config)
+        # Explicit mask: otherwise HF infers padding from pad_token_id and hides those tokens.
+        output = hf_model.generate(
+            input_ids=ids, attention_mask=torch.ones_like(ids), generation_config=config
+        )
     return output[0, ids.shape[1] :].tolist()

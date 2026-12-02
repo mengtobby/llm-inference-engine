@@ -60,7 +60,10 @@ def filter_logits(logits: Tensor, params: SamplingParams) -> Tensor:
     _validate_logits(logits)
     if params.is_greedy:
         raise ValueError("filtering requires a positive temperature")
-    scores = logits.float() / params.temperature
+    # Shift so the best score is 0 before dividing: a tiny temperature then sends the others to
+    # -inf instead of overflowing the best to +inf. Softmax, top-k and top-p ignore the shift.
+    shifted = logits.float() - logits.float().max()
+    scores = shifted / params.temperature
     if params.top_k and params.top_k < scores.numel():
         indices = torch.topk(scores, params.top_k).indices
         keep = torch.zeros_like(scores, dtype=torch.bool).scatter(0, indices, True)

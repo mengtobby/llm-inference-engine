@@ -30,16 +30,21 @@ def _validate_runs(warmup: int, repeats: int) -> None:
         raise ValueError("warmup must be nonnegative and repeats must be positive integers")
 
 
-def time_call(fn: Callable[[], object], warmup: int = 1, repeats: int = 5) -> TimingStats:
+def time_call(
+    fn: Callable[[], object],
+    warmup: int = 1,
+    repeats: int = 5,
+    clock: Callable[[], float] = time.perf_counter,
+) -> TimingStats:
     """Discard warmups and summarize repeated wall-clock measurements."""
     _validate_runs(warmup, repeats)
     for _ in range(warmup):
         fn()
     times = []
     for _ in range(repeats):
-        start = time.perf_counter()
+        start = clock()
         fn()
-        times.append(time.perf_counter() - start)
+        times.append(clock() - start)
     return TimingStats(statistics.median(times), min(times), max(times), repeats)
 
 

@@ -26,6 +26,15 @@ class GenerationResult:
     cache_used_bytes: int
 
 
+def cache_slots_needed(prompt_tokens: int, max_new_tokens: int) -> int:
+    """Slots a request can fill: the prompt plus every generated token except the last.
+
+    The last generated token is returned to the caller but never fed back through the model,
+    so its keys and values are never computed or stored.
+    """
+    return prompt_tokens + max_new_tokens - 1 if max_new_tokens > 0 else 0
+
+
 def _validate(config: ModelConfig, prompt_ids: Sequence[int], max_new_tokens: int) -> None:
     if not prompt_ids:
         raise ValueError("prompt_ids must be nonempty")
@@ -33,6 +42,12 @@ def _validate(config: ModelConfig, prompt_ids: Sequence[int], max_new_tokens: in
         raise ValueError("max_new_tokens must be a nonnegative integer")
     if any(type(token) is not int or not 0 <= token < config.vocab_size for token in prompt_ids):
         raise ValueError("prompt_ids must contain integer vocabulary IDs")
+    needed = cache_slots_needed(len(prompt_ids), max_new_tokens)
+    if needed > config.max_position_embeddings:
+        raise ValueError(
+            f"prompt ({len(prompt_ids)} tokens) + max_new_tokens ({max_new_tokens}) needs "
+            f"{needed} positions, over the model limit of {config.max_position_embeddings}"
+        )
 
 
 def _stream(
@@ -46,14 +61,13 @@ def _stream(
     use_cache: bool,
 ) -> Iterator[tuple[int, KVCache | None]]:
     _validate(config, prompt_ids, max_new_tokens)
+    if max_new_tokens == 0:
+        return
     device = weights.embed.device
     generator = make_generator(seed, device)
     tokens = list(prompt_ids)
-    cache = (
-        allocate_kv_cache(config, len(tokens) + max_new_tokens, weights.embed.dtype, device)
-        if use_cache
-        else None
-    )
+    slots = cache_slots_needed(len(tokens), max_new_tokens)
+    cache = allocate_kv_cache(config, slots, weights.embed.dtype, device) if use_cache else None
     new = tokens[:]
     for _ in range(max_new_tokens):
         if not use_cache:
@@ -111,10 +125,6 @@ def generate(
         if not tokens:
             first = time.perf_counter() - start
         tokens.append(token)
-    if use_cache and max_new_tokens == 0:
-        cache = allocate_kv_cache(
-            config, len(prompt_ids), weights.embed.dtype, weights.embed.device
-        )
     total = time.perf_counter() - start
     return GenerationResult(
         tuple(tokens),

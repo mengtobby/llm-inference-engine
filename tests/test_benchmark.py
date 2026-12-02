@@ -6,11 +6,10 @@ from minivllm.config import load_config
 from minivllm.weights import load_weights
 
 
-def test_time_call(monkeypatch):
+def test_time_call():
     times = iter([0, 3, 4, 5, 6, 8])
-    monkeypatch.setattr("minivllm.benchmark.time.perf_counter", lambda: next(times))
     calls = []
-    stats = time_call(lambda: calls.append(1), warmup=2, repeats=3)
+    stats = time_call(lambda: calls.append(1), warmup=2, repeats=3, clock=lambda: next(times))
     assert len(calls) == 5
     assert (stats.median_s, stats.min_s, stats.max_s, stats.repeats) == (2, 1, 3, 3)
     with pytest.raises(ValueError):
