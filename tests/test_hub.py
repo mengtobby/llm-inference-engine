@@ -1,8 +1,13 @@
 import json
+import re
 
 import pytest
 
 from minivllm import hub
+
+
+def test_revision_is_pinned_commit():
+    assert re.fullmatch(r"[0-9a-f]{40}", hub.MODEL_REVISION)
 
 
 def test_env_directory_and_missing(tmp_path, monkeypatch):

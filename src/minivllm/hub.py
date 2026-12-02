@@ -7,7 +7,8 @@ from pathlib import Path
 from huggingface_hub import snapshot_download
 
 MODEL_ID: str = "Qwen/Qwen2.5-0.5B-Instruct"
-MODEL_REVISION: str = "main"  # Pin to a commit SHA once downloaded.
+# Pinned Hub commit: the D-004 regression baseline must not drift with upstream changes.
+MODEL_REVISION: str = "7ae557604adf67be50417f59c2c2f167def9a775"
 REQUIRED_FILES: tuple[str, ...] = (
     "config.json",
     "generation_config.json",
