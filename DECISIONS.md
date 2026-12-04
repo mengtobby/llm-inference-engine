@@ -451,7 +451,7 @@ Decision: B, with these rules, in a pure-Python `minivllm.scheduler` (no torch, 
    prompt cannot freeze everyone else's output for a whole long pass.
 4. Memory: each admitted request reserves its whole worst case up front,
    `prompt + max_new_tokens - 1` slots (Phase 2's `cache_slots_needed`), against a total
-   `max_cache_tokens` (default 16384 ≈ 393 MB fp32 on Qwen 0.5B). The head of the queue waits
+   `max_cache_tokens` (default 16384 slots × 24,576 bytes ≈ 403 MB fp32 on Qwen 0.5B). The head of the queue waits
    until it fits (no skipping ahead, so big requests are not starved). A request that could never
    fit is rejected when submitted.
 5. A `static` policy flag (admit only when nothing is running) exists purely to measure option A

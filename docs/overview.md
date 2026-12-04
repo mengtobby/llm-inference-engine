@@ -185,8 +185,9 @@ Every phase ends by measuring, and each measurement exposes the problem the next
 |---|---|---|
 | 1 | Logits match Hugging Face (max difference 1.5e-4; same greedy text). 1 token = 62 ms, 16 tokens = 108 ms. | Generating means rerunning everything for every token (wasteful), and single tokens waste the weight read (memory-bound). |
 | 2 | With a KV cache, each new token costs a flat ~62 ms; up to 14.9× faster whole requests at 512-token prompts. | One person at a time: the machine reads 2 GB of weights to make *one* token. |
-| 3 | See [phase3.md](phase3.md): tokens/s at batch 1 vs 16, continuous vs static, and served latency under load. | Worst-case cache reservations waste memory, which limits how many people fit. |
+| 3 | Batching 16 requests: 3.7× the output tokens/s of one-at-a-time (16.6 → 61.9); through the server with 16 users 3.5×, but each user's words arrive 3.8× slower. Continuous beats static by 1.2× on mixed lengths. Answers identical to Phase 2. | Worst-case cache reservations leave ~20% of reserved memory empty, limiting how many people fit; and half of each batch-16 step is a per-request attention loop. |
 | 4 (next) | Paged KV cache: memory handed out in small blocks as needed, not reserved up front. | |
+| 5 (later) | One GPU attention kernel for all requests at once, replacing the per-request loop. | |
 
 ---
 

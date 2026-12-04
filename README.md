@@ -27,8 +27,22 @@ iteration-level scheduling (Yu et al., 2022), and FlashAttention (Dao et al., 20
 All code is AI-written. Every design choice is written up (what was chosen, the alternatives, the
 trade-offs, and the theory behind it) and approved before work goes further. Approved decisions
 are recorded in [DECISIONS.md](DECISIONS.md).
+Phase 3's decisions were delegated to the AI and are marked for review after the fact.
 
 ## Status
+
+**Phase 3 (continuous batching + streaming server) is complete, on CPU.** Many requests share each
+forward pass (one weight read, many tokens), and the batch is re-decided every step. Same 16
+requests: 16.6 → 61.9 output tokens/s at batch size 16 (3.7×); through the HTTP server with 16
+concurrent users 3.5×, at the cost of each user's tokens arriving 3.8× slower. Continuous beats
+static batching by 1.2× throughput and 17% lower mean latency on mixed answer lengths. Every
+batched answer is identical, token for token, to serving the request alone. An OpenAI-compatible
+streaming server and a load generator:
+
+```bash
+python -m minivllm.server                  # http://127.0.0.1:8000/v1/completions
+python -m minivllm.loadgen --url http://127.0.0.1:8000 --num-requests 32 --prompt-len 64   --max-tokens 32 --concurrency 8
+```
 
 **Phase 2 (KV cache + sampling) is complete.** With the cache, each new token costs a flat ~62 ms
 on a laptop CPU regardless of text length (the cost of reading the weights once); without it,
@@ -44,9 +58,11 @@ python -m minivllm.generate "Explain a KV cache in one paragraph."
 real weights (same top token everywhere, identical 50-token greedy output, max logit difference
 1.5e-4 within the 1e-3 bar derived in D-012).
 
-Plain-language explanations with measurements, limitations and likely interview questions:
-[docs/phase1.md](docs/phase1.md), [docs/phase2.md](docs/phase2.md).
-Benchmark results: [benchmarks/results/phase2.md](benchmarks/results/phase2.md).
+How the pieces fit together, following one request through the whole system:
+[docs/overview.md](docs/overview.md). Plain-language explanations of each phase with
+measurements, limitations and likely interview questions: [docs/phase1.md](docs/phase1.md),
+[docs/phase2.md](docs/phase2.md), [docs/phase3.md](docs/phase3.md). Benchmark results:
+[phase 2](benchmarks/results/phase2.md), [phase 3](benchmarks/results/phase3.md).
 
 ## Development
 
@@ -58,7 +74,6 @@ uv run pytest -m model                     # real-model checks (~10 min on CPU; 
 ```
 
 Set `UV_PROJECT_ENVIRONMENT` to keep the virtual environment outside a synced folder (e.g. OneDrive).
-```
 
 To run the real-model tests from a manual download, set `MINIVLLM_MODEL_DIR` to a folder that
 contains `config.json`, `generation_config.json`, `model.safetensors`, `tokenizer.json` and
