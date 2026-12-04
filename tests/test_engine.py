@@ -1,0 +1,103 @@
+import pytest
+from hf_oracle import make_tiny_hf_checkpoint
+
+from minivllm.config import load_config
+from minivllm.engine import LLMEngine, drain
+from minivllm.generation import generate
+from minivllm.sampling import SamplingParams
+from minivllm.scheduler import SchedulerConfig
+from minivllm.weights import load_weights
+
+
+@pytest.fixture(scope="module")
+def model(tmp_path_factory):
+    path = make_tiny_hf_checkpoint(tmp_path_factory.mktemp("engine"), seed=42)
+    config = load_config(path)
+    return load_weights(path, config), config
+
+
+@pytest.mark.parametrize(
+    "limits",
+    [
+        SchedulerConfig(),
+        SchedulerConfig(max_num_seqs=1),
+        SchedulerConfig(max_num_seqs=3, max_num_batched_tokens=8),
+        SchedulerConfig(max_cache_tokens=55),
+        SchedulerConfig(policy="static"),
+    ],
+)
+def test_parity(model, limits):
+    weights, config = model
+    engine = LLMEngine(weights, config, limits)
+    cases = [
+        (tuple(range(1, n + 1)), out)
+        for n, out in [(1, 1), (3, 4), (8, 6), (16, 3), (30, 8), (40, 12)]
+    ]
+    expected = {}
+    for i, (prompt, count) in enumerate(cases):
+        key = engine.add_request(prompt, count, request_id=str(i))
+        expected[key] = generate(weights, config, prompt, count).token_ids
+    assert drain(engine) == expected
+    assert engine.stats().reserved_cache_tokens == 0
+    assert engine.stats().used_cache_tokens == 0
+
+
+def test_sampling_arrivals_and_stats(model):
+    weights, config = model
+    params = SamplingParams(temperature=0.8, top_k=20, top_p=0.9)
+    engine = LLMEngine(weights, config, SchedulerConfig(max_num_seqs=3, max_num_batched_tokens=8))
+    first = engine.add_request([1, 2, 3], 7, params, seed=12)
+    outputs = {first: tuple(o.new_token_ids[0] for o in engine.step())}
+    second = engine.add_request(list(range(12)), 5, params, seed=13)
+    stats = engine.stats()
+    assert stats.reserved_cache_tokens >= stats.used_cache_tokens
+    assert (
+        stats.reserved_cache_bytes
+        == stats.reserved_cache_tokens
+        * 2
+        * config.num_layers
+        * config.num_kv_heads
+        * config.head_dim
+        * weights.embed.element_size()
+    )
+    for key, tokens in drain(engine).items():
+        outputs[key] = outputs.get(key, ()) + tokens
+    assert outputs[first] == generate(weights, config, [1, 2, 3], 7, params, seed=12).token_ids
+    assert (
+        outputs[second] == generate(weights, config, list(range(12)), 5, params, seed=13).token_ids
+    )
+
+
+def test_stop_abort_and_validation(model):
+    weights, config = model
+    token = generate(weights, config, [1], 1).token_ids[0]
+    engine = LLMEngine(weights, config, SchedulerConfig(max_num_seqs=1), [token])
+    engine.add_request([1], 3, request_id="stop")
+    engine.add_request([1], 3, request_id="waiting")
+    assert engine.abort_request("waiting").finish_reason == "abort"
+    output = engine.step()[0]
+    assert output.finished and output.finish_reason == "stop"
+    engine.add_request([1], 3, request_id="ignore", ignore_eos=True)
+    assert not engine.step()[0].finished
+    assert engine.abort_request("ignore").num_output_tokens == 1
+    assert engine.abort_request("ignore") is None
+    for prompt, count, params in [
+        ([], 1, SamplingParams()),
+        ([1], 0, SamplingParams()),
+        ([1], 1, None),
+    ]:
+        with pytest.raises(ValueError):
+            engine.add_request(prompt, count, params)
+    assert not engine.has_unfinished()
+
+
+def test_concurrency(model):
+    weights, config = model
+    steps = []
+    for size in (1, 4):
+        engine = LLMEngine(weights, config, SchedulerConfig(max_num_seqs=size))
+        for _ in range(4):
+            engine.add_request([1, 2], 5)
+        drain(engine)
+        steps.append(engine.stats().steps)
+    assert steps[1] * 2 < steps[0]
