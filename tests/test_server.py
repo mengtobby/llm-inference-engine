@@ -1,0 +1,131 @@
+import json
+
+import pytest
+from fastapi.testclient import TestClient
+from tiny_model import make_tiny_model_dir
+
+from minivllm.config import load_config
+from minivllm.engine import LLMEngine
+from minivllm.generation import generate
+from minivllm.server import create_app
+from minivllm.weights import load_weights
+
+
+@pytest.fixture(scope="module")
+def model(tmp_path_factory):
+    path = make_tiny_model_dir(tmp_path_factory.mktemp("server"), seed=42)
+    config = load_config(path)
+    return load_weights(path, config), config
+
+
+def test_completion_and_stream(model):
+    weights, config = model
+    app = create_app(LLMEngine(weights, config))
+    body = {"prompt": [1, 2], "max_tokens": 3, "temperature": 0}
+    with TestClient(app) as client:
+        assert client.get("/health").json()["status"] == "ok"
+        result = client.post("/v1/completions", json=body).json()
+        lines = client.post("/v1/completions", json={**body, "stream": True}).text.splitlines()
+        chunks = [json.loads(line[6:]) for line in lines if line.startswith("data: {")]
+        assert lines[-2] == "data: [DONE]"
+        ids = [token for chunk in chunks for token in chunk["choices"][0]["token_ids"]]
+        assert ids == list(generate(weights, config, [1, 2], 3).token_ids)
+        assert ids == result["choices"][0]["token_ids"]
+        assert chunks[-1]["usage"]["completion_tokens"] == 3
+        assert client.post("/v1/completions", json={**body, "prompt": []}).status_code == 400
+        assert client.post("/v1/completions", json={**body, "prompt": "hello"}).status_code == 400
+
+
+def test_validation_and_text(model, tmp_path_factory):
+    from minivllm.tokenizer import load_tokenizer
+
+    weights, config = model
+    path = make_tiny_model_dir(tmp_path_factory.mktemp("tokenizer"), seed=42)
+    tokenizer = load_tokenizer(path)
+    with TestClient(create_app(LLMEngine(weights, config), tokenizer)) as client:
+        for body in (
+            {"prompt": [], "temperature": 0},
+            {"prompt": [9999]},
+            {"prompt": [1], "temperature": -1},
+            {"prompt": [1], "max_tokens": 300},
+        ):
+            response = client.post("/v1/completions", json=body)
+            assert response.status_code == 400
+            assert response.json()["error"]["type"] == "invalid_request_error"
+        assert client.post("/v1/completions", json={"prompt": ["bad"]}).status_code == 422
+        result = client.post(
+            "/v1/completions", json={"prompt": "hello", "max_tokens": 2, "temperature": 0}
+        ).json()
+        choice = result["choices"][0]
+        assert choice["text"] == tokenizer.decode(choice["token_ids"])
+
+
+def test_async_abort_and_recovery(model):
+    import asyncio
+
+    from minivllm.sampling import GREEDY
+    from minivllm.server import AsyncEngine
+
+    async def run():
+        weights, config = model
+        engine = LLMEngine(weights, config)
+        bridge = AsyncEngine(engine)
+        await bridge.start()
+        stream = bridge.generate([1], 20, GREEDY)
+        await anext(stream)
+        await stream.aclose()
+        for _ in range(100):
+            await asyncio.sleep(0.001)
+            if not engine.has_unfinished():
+                break
+        assert not engine.has_unfinished()
+        assert engine.stats().reserved_cache_tokens == 0
+        original = engine.step
+
+        def fail():
+            engine.step = original
+            raise ValueError("broken step")
+
+        engine.step = fail
+        with pytest.raises(RuntimeError, match="broken step"):
+            async for _ in bridge.generate([1], 2, GREEDY):
+                pass
+        outputs = [out async for out in bridge.generate([1], 2, GREEDY)]
+        assert outputs[-1].finished
+        await bridge.stop()
+
+    asyncio.run(run())
+
+
+def test_main_invalid_arguments():
+    from minivllm.server import main
+
+    for args in (["--port", "0"], ["--threads", "0"], ["--policy", "invalid"]):
+        with pytest.raises(SystemExit) as exc:
+            main(args)
+        assert exc.value.code == 2
+
+
+def test_concurrent_requests_and_stop(model):
+    from concurrent.futures import ThreadPoolExecutor
+
+    weights, config = model
+    first = generate(weights, config, [1], 1).token_ids[0]
+    engine = LLMEngine(weights, config, stop_ids=[first])
+    with TestClient(create_app(engine)) as client:
+
+        def request(prompt):
+            return client.post(
+                "/v1/completions",
+                json={"prompt": prompt, "max_tokens": 3, "temperature": 0, "ignore_eos": True},
+            ).json()["choices"][0]["token_ids"]
+
+        prompts = [[1], [2, 3], [4, 5, 6]]
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            results = list(pool.map(request, prompts))
+        assert results == [list(generate(weights, config, p, 3).token_ids) for p in prompts]
+        stopped = client.post(
+            "/v1/completions", json={"prompt": [1], "max_tokens": 3, "temperature": 0}
+        ).json()
+        assert stopped["choices"][0]["finish_reason"] == "stop"
+        assert stopped["choices"][0]["token_ids"] == [first]
