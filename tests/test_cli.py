@@ -4,24 +4,14 @@ from pathlib import Path
 
 import pytest
 import torch
-from hf_oracle import make_tiny_hf_checkpoint
-from tokenizers import Tokenizer as RawTokenizer
-from tokenizers.models import WordLevel
-from tokenizers.pre_tokenizers import Whitespace
+from tiny_model import make_tiny_model_dir
 
 from minivllm.generate import main, new_text
 
 
 @pytest.fixture
 def tiny_dir(tmp_path, monkeypatch):
-    make_tiny_hf_checkpoint(tmp_path, 4)
-    words = ["[UNK]", "<|im_start|>", "<|im_end|>", "<|endoftext|>", "hello"]
-    vocab = {word: i for i, word in enumerate(words + [f"token{i}" for i in range(251)])}
-    tokenizer = RawTokenizer(WordLevel(vocab, unk_token="[UNK]"))
-    tokenizer.pre_tokenizer = Whitespace()
-    tokenizer.save(str(tmp_path / "tokenizer.json"))
-    (tmp_path / "tokenizer_config.json").write_text("{}")
-    (tmp_path / "generation_config.json").write_text(json.dumps({"eos_token_id": 3}))
+    make_tiny_model_dir(tmp_path, 4)
     monkeypatch.setenv("MINIVLLM_MODEL_DIR", str(tmp_path))
     return tmp_path
 

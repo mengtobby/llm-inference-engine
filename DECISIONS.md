@@ -356,3 +356,193 @@ text as-is), streams text as it is generated, then prints time to first token an
 Options: `--max-new-tokens`, `--temperature`, `--top-k`, `--top-p`, `--seed`, `--no-cache`.
 Stops at the model's end-of-answer token. Streaming decodes the full text so far and prints only
 the new complete part, so characters spread over several tokens (emoji, CJK) never print broken.
+
+---
+
+# Phase 3: continuous batching and a streaming server
+
+The user delegated every Phase 3 decision ("build phase 3 entirely including all decisions") and
+will review them afterwards. Each entry below is marked `decided (delegated)`: made by Claude on
+the user's behalf, open to being overturned.
+
+## D-019: Where Phase 3 runs
+Status: decided (delegated), pending review
+Date: 2026-12-03
+Phase: 3
+
+Context: D-001 planned a rented L4 GPU from Phase 3 on. Renting needs the user's account and
+money, which cannot be spent unattended.
+
+Options:
+- A. Wait for the GPU before building anything. Blocks all progress.
+- B. Build and measure on the local CPU now; keep every piece device-agnostic (`--device`), and
+  repeat the measurements on the GPU later.
+
+Decision: B. All Phase 3 code takes a device argument and never assumes CPU. Results in
+`benchmarks/results/phase3.*` are labelled CPU fp32. The GPU rerun is a single command once a
+box exists (see docs/phase3.md, "Running on a rented GPU").
+
+Why: Continuous batching is about scheduling, and its main effect (one weight read shared by many
+requests) already shows on a CPU because decoding is memory-bound there too (Phase 1: 1 token
+62 ms, 16 tokens 108 ms). Absolute numbers will change on a GPU; the shape of the results will not.
+
+Consequences: Phase 3 numbers are CPU numbers. D-001's GPU plan is unchanged for Phases 4–7
+(the Triton kernel in Phase 5 truly needs a GPU).
+
+## D-020: How several requests share one forward pass ("flattened" batch)
+Status: decided (delegated), pending review
+Date: 2026-12-03
+Phase: 3
+
+Context: To serve many users, each forward pass should carry tokens from many requests at once.
+Requests have different lengths and are at different stages (some reading their prompt, some
+writing one token at a time).
+
+Options:
+- A. Padded batch `[batch, max_len]`: pad every request to the longest with dummy tokens and mask
+  them. Simple tensor shapes, but wastes compute on padding (a 500-token prompt next to a
+  1-token decode pads the decode to 500) and needs a padded KV cache.
+- B. Flattened ("ragged") batch: concatenate all requests' new tokens into one list of T tokens.
+  Everything except attention (embeddings, Q/K/V/O projections, MLP, norms, lm_head) works on
+  rows independently, so it runs once over all T rows. Attention is the only step where a token
+  must look at its own request's history, so it runs per request over that request's cache.
+- C. Run each request separately (Phase 2, one at a time). No sharing of weight reads.
+
+Decision: B, in a new `minivllm.batch_model.forward_batch`. The existing `forward` and
+`forward_with_cache` stay unchanged and become the reference that the batch version must match.
+
+Why: In decode, the time goes into reading ~2 GB of weights per pass (memory-bound, Phase 1).
+With B, the weights are read once for all T rows, so 16 requests cost about as much as one pass
+with 16 tokens instead of 16 passes. No padding is computed. This is the layout vLLM uses, and it
+lets prompt chunks and single decode tokens ride in the same pass. The per-request attention loop
+is the part Phase 4 (paged cache) and Phase 5 (a single Triton kernel over all requests) replace.
+
+Consequences: A Python loop over requests inside each layer (24 layers × batch) adds overhead
+that grows with batch size; measured in the benchmark. Results can differ from one-at-a-time in
+the last bits because matrix multiply sums in a different order for different row counts, so
+batch-vs-single tests use a tolerance (1e-5 tiny, D-012's 1e-3 on the real model) plus exact
+greedy-token equality.
+
+## D-021: Scheduler (who runs in each step)
+Status: decided (delegated), pending review
+Date: 2026-12-03
+Phase: 3
+
+Context: Requests arrive at random times and finish at different times. Something must decide,
+every step, which requests run and how many of their tokens.
+
+Options:
+- A. Static batching: form a batch, run it until every request finishes, then form the next.
+  Short requests wait for the longest one; newcomers wait for the whole batch.
+- B. Continuous (iteration-level) batching: re-decide every step. Finished requests leave at once
+  and waiting requests join at once (the Orca idea, used by vLLM, TGI, SGLang).
+- C. B plus preemption (pause a request and free its memory when memory runs out).
+
+Decision: B, with these rules, in a pure-Python `minivllm.scheduler` (no torch, unit-testable):
+1. One unified rule for prompt and output tokens: each request has "known" tokens (prompt plus
+   generated) and "computed" tokens (already in its cache). Each step it is given
+   `min(known - computed, budget left)` tokens. A decoding request needs 1; a new request needs
+   its whole prompt. A request whose chunk reaches its last known token gets logits and samples.
+2. Limits per step: at most `max_num_seqs` requests running (default 16) and at most
+   `max_num_batched_tokens` tokens per pass (default 512). Running requests are served first
+   (their 1 decode token each always fits, since the budget must be ≥ max_num_seqs), then waiting
+   requests are admitted first-come-first-served.
+3. Chunked prefill: a prompt longer than the budget left is split across steps, so one long
+   prompt cannot freeze everyone else's output for a whole long pass.
+4. Memory: each admitted request reserves its whole worst case up front,
+   `prompt + max_new_tokens - 1` slots (Phase 2's `cache_slots_needed`), against a total
+   `max_cache_tokens` (default 16384 ≈ 393 MB fp32 on Qwen 0.5B). The head of the queue waits
+   until it fits (no skipping ahead, so big requests are not starved). A request that could never
+   fit is rejected when submitted.
+5. A `static` policy flag (admit only when nothing is running) exists purely to measure option A
+   against B.
+
+Why: Reserving the worst case means a running request can never run out of memory, so no
+preemption (C) is needed. The cost is waste: most requests stop early, yet their full reservation
+was held. Measuring that waste is the motivation for Phase 4 (paged cache, memory on demand,
+which then needs preemption).
+
+Consequences: Admission is limited by worst-case memory, not real use. Fairness is plain FCFS.
+No priorities.
+
+## D-022: Engine API (the loop that runs steps)
+Status: decided (delegated), pending review
+Date: 2026-12-03
+Phase: 3
+
+Decision: `minivllm.engine.LLMEngine`, synchronous and step-based:
+`add_request(prompt_ids, max_new_tokens, params, seed, request_id) -> id`,
+`abort_request(id)`, `step() -> list[RequestOutput]` (one scheduling decision + one
+`forward_batch` + sampling), `has_unfinished()`, `stats()`. Each request keeps its own
+`SamplingParams`, seeded generator (D-015) and Phase 2 `KVCache`, allocated when it is first
+scheduled and dropped when it finishes. A request finishes on a stop token (`stop`), on reaching
+`max_new_tokens` (`length`) or on `abort`. Request bookkeeping inside the engine is mutable and
+owned by the single thread that calls `step()`: a second documented exception to the
+immutability rule (after D-013), because a scheduler's job is to update state every few
+milliseconds. Everything handed out (`RequestOutput`, `EngineStats`) is a frozen dataclass.
+
+Why: A synchronous core is deterministic and easy to test: tests call `step()` in a loop and
+compare against Phase 2 `generate`. Network and concurrency live in a thin layer on top (D-023).
+
+## D-023: Server (HTTP streaming)
+Status: decided (delegated), pending review
+Date: 2026-12-03
+Phase: 3
+
+Options for the API shape: our own JSON format, or the OpenAI `/v1/completions` format.
+
+Decision:
+- FastAPI app with `GET /health` and `POST /v1/completions` in the OpenAI completions shape
+  (the subset that matters): `prompt` as text or a list of token ids, `max_tokens` (default 16),
+  `temperature` (1.0), `top_p` (1.0), plus the vLLM extensions `top_k`, `seed` and `ignore_eos`;
+  `stream: true` returns Server-Sent Events, one `data: {...}` chunk per generated token, a final
+  chunk with `finish_reason` and `usage`, then `data: [DONE]`. Bad requests get HTTP 400 with an
+  OpenAI-style `{"error": {...}}` body.
+- `AsyncEngine` bridges the web server and the engine: one background task runs `engine.step()`
+  in a worker thread (`asyncio.to_thread`) so the web server keeps accepting connections while
+  the model computes; new requests and cancellations are queued and applied between steps, so the
+  engine is only ever touched by one thread at a time. Each request gets an `asyncio.Queue` of
+  outputs. A client that disconnects is aborted so its memory is freed.
+- Text streaming reuses Phase 2's `new_text` (never prints half a character).
+- `python -m minivllm.server` binds to 127.0.0.1 by default (not exposed to the network).
+
+Why OpenAI format: the same load generator can then measure vLLM in Phase 7 without changes,
+and the API is familiar to anyone reviewing the project.
+
+## D-024: Load generator and serving metrics
+Status: decided (delegated), pending review
+Date: 2026-12-03
+Phase: 3
+
+Decision: `minivllm.loadgen` (async httpx client, also a CLI) sends N requests with seeded random
+token-id prompts of a fixed length, `ignore_eos` so every request produces exactly
+`max_tokens`, greedy. Two arrival modes: fixed concurrency (C requests always in flight, a
+closed loop) and a request rate (Poisson arrivals, an open loop, like real users). Per request it
+records time to first token (TTFT), time per output token after the first (TPOT), gaps between
+chunks (ITL) and end-to-end latency; the summary reports output tokens/s, requests/s and
+p50/p90/p99 of each.
+
+Benchmark (`benchmarks/run_phase3.py`, method from D-016):
+1. Engine only (no HTTP): output tokens/s for the same 16 requests at max batch size
+   1, 2, 4, 8, 16. Batch 1 is Phase 2 behaviour, so this isolates the gain from batching.
+2. Continuous vs static on requests with mixed output lengths: total time and average latency.
+3. Through the server: concurrency 1, 4, 16: throughput, TTFT and TPOT percentiles.
+4. Cache reservation waste: reserved vs actually used slots.
+
+## D-025: Phase 3 tests
+Status: decided (delegated), pending review
+Date: 2026-12-03
+Phase: 3
+
+Decision:
+1. `forward_batch` vs one-at-a-time `forward_with_cache`: mixed prompt chunks and decode tokens,
+   logits within 1e-5 (tiny models), caches identical.
+2. Engine vs Phase 2 `generate`: many requests, different lengths, greedy and seeded sampling,
+   under several scheduler settings (batch 1, small budgets that force chunked prefill, tight
+   memory, static policy): every request's tokens identical. On the real model (marked `model`):
+   the five standard prompts batched together match Phase 2 greedy exactly.
+3. Scheduler alone: budgets, FCFS order, memory admission, chunking, abort, rejection, static.
+4. Server: streaming and non-streaming format, validation errors, concurrent requests match the
+   engine, cancellation frees the request.
+5. Load generator: percentile maths on fixed numbers; an end-to-end run against the in-process
+   app.

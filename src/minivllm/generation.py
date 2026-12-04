@@ -35,7 +35,8 @@ def cache_slots_needed(prompt_tokens: int, max_new_tokens: int) -> int:
     return prompt_tokens + max_new_tokens - 1 if max_new_tokens > 0 else 0
 
 
-def _validate(config: ModelConfig, prompt_ids: Sequence[int], max_new_tokens: int) -> None:
+def validate_request(config: ModelConfig, prompt_ids: Sequence[int], max_new_tokens: int) -> None:
+    """Reject empty or out-of-vocabulary prompts and requests longer than the model allows."""
     if not prompt_ids:
         raise ValueError("prompt_ids must be nonempty")
     if type(max_new_tokens) is not int or max_new_tokens < 0:
@@ -60,7 +61,7 @@ def _stream(
     seed: int | None,
     use_cache: bool,
 ) -> Iterator[tuple[int, KVCache | None]]:
-    _validate(config, prompt_ids, max_new_tokens)
+    validate_request(config, prompt_ids, max_new_tokens)
     if max_new_tokens == 0:
         return
     device = weights.embed.device
