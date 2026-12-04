@@ -15,7 +15,7 @@ from minivllm.benchmark import machine_info, to_markdown
 from minivllm.config import load_config
 from minivllm.generate import find_model_dir
 from minivllm.loadgen import run_load, summarize, summary_to_dict
-from minivllm.serving_bench import bench_batch_sizes, bench_policies
+from minivllm.serving_bench import bench_batch_sizes, bench_policies, prompt_vocab
 from minivllm.weights import load_weights
 
 
@@ -55,7 +55,7 @@ def _server_rows(args, config, settings):
                     settings["prompt_len"],
                     settings["new_tokens"],
                     concurrency=concurrency,
-                    vocab_size=config.vocab_size,
+                    vocab_size=prompt_vocab(config),
                 )
             )
             rows.append(
@@ -69,6 +69,20 @@ def _server_rows(args, config, settings):
         except subprocess.TimeoutExpired:
             process.kill()
             process.wait()
+
+
+def flatten_server_row(row: dict) -> dict:
+    """Keep the readable columns for markdown: throughput plus p50/p99 latencies."""
+    flat = {
+        "concurrency": row["concurrency"],
+        "requests": row["num_requests"],
+        "errors": row["num_errors"],
+        "output_tokens_per_s": row["output_tokens_per_s"],
+    }
+    for metric in ("ttft", "tpot", "itl", "e2e"):
+        for stat in ("p50", "p99"):
+            flat[f"{metric}_{stat}_ms"] = row[f"{metric}_ms"][stat]
+    return flat
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -124,7 +138,7 @@ def main(argv: list[str] | None = None) -> int:
     markdown = "# Phase 3 benchmark\n\n## Batch sizes\n\n" + to_markdown(batch)
     markdown += "\n\n## Policies\n\n" + to_markdown(policies)
     if server:
-        markdown += "\n\n## Server\n\n" + to_markdown(server)
+        markdown += "\n\n## Server\n\n" + to_markdown([flatten_server_row(r) for r in server])
     markdown += "\n"
     out = Path(args.output_dir)
     out.mkdir(parents=True, exist_ok=True)

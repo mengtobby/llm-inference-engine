@@ -101,3 +101,15 @@ def test_concurrency(model):
         drain(engine)
         steps.append(engine.stats().steps)
     assert steps[1] * 2 < steps[0]
+
+
+def test_seed_range_is_validated_before_queueing(model):
+    weights, config = model
+    engine = LLMEngine(weights, config)
+    for seed in (2**64, -(2**63) - 1, 1.5, True):
+        with pytest.raises(ValueError, match="seed"):
+            engine.add_request([1], 2, seed=seed)
+    assert not engine.has_unfinished()
+    engine.add_request([1], 2, seed=2**64 - 1)
+    engine.add_request([1], 2, seed=-(2**63))
+    assert len(drain(engine)) == 2

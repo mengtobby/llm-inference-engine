@@ -8,19 +8,38 @@ from minivllm.engine import LLMEngine, drain
 from minivllm.loadgen import make_prompts, percentile
 from minivllm.scheduler import SchedulerConfig
 
+# Same per-step token budget as the server default, so engine and server numbers are comparable.
+TOKEN_BUDGET = SchedulerConfig().max_num_batched_tokens
+# Qwen2.5's ordinary vocabulary ends here; higher ids are special or untrained padding tokens.
+ORDINARY_VOCAB = 151643
+
+
+def prompt_vocab(config) -> int:
+    """Random prompts use ordinary tokens only."""
+    return min(config.vocab_size, ORDINARY_VOCAB)
+
 
 def _engine(weights, config, batch, num_requests, prompt_len, longest, policy):
     limits = SchedulerConfig(
-        batch, max(batch, prompt_len), num_requests * (prompt_len + longest - 1), policy
+        batch, max(batch, TOKEN_BUDGET), num_requests * (prompt_len + longest - 1), policy
     )
     return LLMEngine(weights, config, limits)
+
+
+def _warmup(weights, config) -> None:
+    """Run one small batch first so one-time start-up costs never land in a measurement (D-016)."""
+    engine = _engine(weights, config, 2, 2, 4, 2, "continuous")
+    for prompt in make_prompts(2, 4, prompt_vocab(config), 1):
+        engine.add_request(prompt, 2, ignore_eos=True)
+    drain(engine)
 
 
 def bench_batch_sizes(
     weights, config, batch_sizes: Sequence[int], num_requests: int, prompt_len: int, new_tokens: int
 ) -> list[dict[str, object]]:
     """Measure identical workloads at different maximum batch sizes."""
-    prompts = make_prompts(num_requests, prompt_len, config.vocab_size, 0)
+    prompts = make_prompts(num_requests, prompt_len, prompt_vocab(config), 0)
+    _warmup(weights, config)
     rows = []
     baseline = 0.0
     for batch in batch_sizes:
@@ -56,7 +75,8 @@ def bench_policies(
     """Measure completion latency and cache occupancy under both policies."""
     if not output_lengths or any(type(x) is not int or x < 1 for x in output_lengths):
         raise ValueError("output_lengths must contain positive integers")
-    prompts = make_prompts(num_requests, prompt_len, config.vocab_size, 0)
+    prompts = make_prompts(num_requests, prompt_len, prompt_vocab(config), 0)
+    _warmup(weights, config)
     rows = []
     for policy in ("continuous", "static"):
         engine = _engine(
@@ -65,7 +85,7 @@ def bench_policies(
         for i, prompt in enumerate(prompts):
             engine.add_request(prompt, output_lengths[i % len(output_lengths)], ignore_eos=True)
         start = time.perf_counter()
-        latencies, cache_use = [], []
+        latencies, cache_use, reserved, used = [], [], [], []
         tokens = 0
         while engine.has_unfinished():
             outputs = engine.step()
@@ -73,6 +93,8 @@ def bench_policies(
             tokens += sum(len(output.new_token_ids) for output in outputs)
             latencies.extend(now - start for output in outputs if output.finished)
             stats = engine.stats()
+            reserved.append(stats.reserved_cache_tokens)
+            used.append(stats.used_cache_tokens)
             cache_use.append(
                 stats.used_cache_tokens / stats.reserved_cache_tokens
                 if stats.reserved_cache_tokens
@@ -87,6 +109,8 @@ def bench_policies(
                 "mean_latency_s": statistics.mean(latencies),
                 "p90_latency_s": percentile(latencies, 0.9),
                 "mean_cache_use": statistics.mean(cache_use),
+                "mean_reserved_tokens": statistics.mean(reserved),
+                "mean_used_tokens": statistics.mean(used),
             }
         )
     return rows

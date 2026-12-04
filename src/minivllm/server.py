@@ -5,13 +5,13 @@ import asyncio
 import json
 import logging
 import time
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager, suppress
 from uuid import uuid4
 
 import torch
 import uvicorn
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, StrictBool, StrictInt, StrictStr
 
@@ -55,9 +55,14 @@ class AsyncEngine:
         self._aborts.clear()
 
     def validate(
-        self, prompt_ids: Sequence[int], max_new_tokens: int, params: SamplingParams
+        self,
+        prompt_ids: Sequence[int],
+        max_new_tokens: int,
+        params: SamplingParams,
+        seed: int | None = None,
     ) -> None:
-        self.engine.validate(prompt_ids, max_new_tokens, params)
+        """Check a request without touching engine state (safe while a step runs)."""
+        self.engine.validate(prompt_ids, max_new_tokens, params, seed)
 
     async def generate(
         self,
@@ -67,7 +72,7 @@ class AsyncEngine:
         seed: int | None = None,
         ignore_eos: bool = False,
     ) -> AsyncIterator[RequestOutput]:
-        self.validate(prompt_ids, max_new_tokens, params)
+        self.validate(prompt_ids, max_new_tokens, params, seed)
         request_id = uuid4().hex
         queue: asyncio.Queue = asyncio.Queue()
         self._queues[request_id] = queue
@@ -143,6 +148,42 @@ class CompletionRequest(BaseModel):
     stream_options: dict | None = None
 
 
+DISCONNECT_POLL_S = 0.1
+
+
+def _error(message: str, kind: str) -> dict:
+    """OpenAI-style error body."""
+    return {"error": {"message": message, "type": kind}}
+
+
+async def collect_until_disconnect(
+    chunks: AsyncIterator[dict], is_disconnected: Callable[[], Awaitable[bool]]
+) -> list[dict] | None:
+    """Gather every chunk, or return None once the client has gone.
+
+    A normal (non-streaming) endpoint is not cancelled when its client disconnects, so poll for it.
+    Cancelling the consumer runs AsyncEngine.generate's cleanup, which aborts the request and
+    frees its cache reservation.
+    """
+    collected: list[dict] = []
+
+    async def consume() -> None:
+        async for chunk in chunks:
+            collected.append(chunk)
+
+    consumer = asyncio.create_task(consume())
+    while True:
+        done, _ = await asyncio.wait({consumer}, timeout=DISCONNECT_POLL_S)
+        if done:
+            consumer.result()  # re-raise an engine failure
+            return collected
+        if await is_disconnected():
+            consumer.cancel()
+            with suppress(asyncio.CancelledError):
+                await consumer
+            return None
+
+
 def _usage(output: RequestOutput) -> dict:
     return {
         "prompt_tokens": output.num_prompt_tokens,
@@ -172,7 +213,7 @@ def create_app(
         return {"status": "ok", "running": stats.num_running, "waiting": stats.num_waiting}
 
     @app.post("/v1/completions")
-    async def completions(body: CompletionRequest):
+    async def completions(body: CompletionRequest, request: Request):
         try:
             if isinstance(body.prompt, str):
                 if tokenizer is None:
@@ -181,12 +222,9 @@ def create_app(
             else:
                 prompt = body.prompt
             params = SamplingParams(body.temperature, body.top_k, body.top_p)
-            bridge.validate(prompt, body.max_tokens, params)
+            bridge.validate(prompt, body.max_tokens, params, body.seed)
         except ValueError as exc:
-            return JSONResponse(
-                status_code=400,
-                content={"error": {"message": str(exc), "type": "invalid_request_error"}},
-            )
+            return JSONResponse(status_code=400, content=_error(str(exc), "invalid_request_error"))
         metadata = {
             "id": "cmpl-" + uuid4().hex,
             "object": "text_completion",
@@ -223,14 +261,24 @@ def create_app(
         if body.stream:
 
             async def sse():
-                async for chunk in events():
-                    yield "data: " + json.dumps(chunk) + "\n\n"
+                try:
+                    async for chunk in events():
+                        yield "data: " + json.dumps(chunk) + "\n\n"
+                except RuntimeError as exc:
+                    # Headers (200) are already sent, so report the failure as a final event.
+                    yield "data: " + json.dumps(_error(str(exc), "server_error")) + "\n\n"
                 yield "data: [DONE]\n\n"
 
             return StreamingResponse(sse(), media_type="text/event-stream")
+        try:
+            chunks = await collect_until_disconnect(events(), request.is_disconnected)
+        except RuntimeError as exc:
+            return JSONResponse(status_code=500, content=_error(str(exc), "server_error"))
+        if chunks is None:  # client gone; nobody reads this response
+            return JSONResponse(status_code=499, content=_error("client disconnected", "aborted"))
         ids = []
         text = ""
-        async for chunk in events():
+        for chunk in chunks:
             choice = chunk["choices"][0]
             ids.extend(choice["token_ids"])
             text += choice["text"]

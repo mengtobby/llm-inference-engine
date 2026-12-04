@@ -11,8 +11,11 @@ from minivllm.config import ModelConfig
 from minivllm.generation import cache_slots_needed, validate_request
 from minivllm.kv_cache import KVCache, allocate_kv_cache
 from minivllm.sampling import GREEDY, SamplingParams, make_generator, sample_next
-from minivllm.scheduler import Scheduler, SchedulerConfig
+from minivllm.scheduler import ScheduledChunk, Scheduler, SchedulerConfig
 from minivllm.weights import ModelWeights
+
+# torch.Generator.manual_seed accepts exactly this range.
+SEED_MIN, SEED_MAX = -(2**63), 2**64 - 1
 
 
 @dataclass(frozen=True)
@@ -72,10 +75,16 @@ class LLMEngine:
         self._steps = 0
 
     def validate(
-        self, prompt_ids: Sequence[int], max_new_tokens: int, params: SamplingParams = GREEDY
+        self,
+        prompt_ids: Sequence[int],
+        max_new_tokens: int,
+        params: SamplingParams = GREEDY,
+        seed: int | None = None,
     ) -> None:
         """Validate a request without changing engine state."""
         validate_request(self.config, prompt_ids, max_new_tokens)
+        if seed is not None and (type(seed) is not int or not SEED_MIN <= seed <= SEED_MAX):
+            raise ValueError(f"seed must be an integer in [{SEED_MIN}, {SEED_MAX}]")
         if max_new_tokens < 1:
             raise ValueError("max_new_tokens must be positive")
         if not isinstance(params, SamplingParams):
@@ -96,7 +105,7 @@ class LLMEngine:
         ignore_eos: bool = False,
     ) -> str:
         """Queue a validated request and return its identifier."""
-        self.validate(prompt_ids, max_new_tokens, params)
+        self.validate(prompt_ids, max_new_tokens, params, seed)
         request_id = uuid4().hex if request_id is None else request_id
         if not isinstance(request_id, str):
             raise ValueError("request_id must be a string")
@@ -130,7 +139,7 @@ class LLMEngine:
         del self._requests[request_id]
         return output
 
-    def _chunk(self, chunk) -> SequenceChunk:
+    def _chunk(self, chunk: ScheduledChunk) -> SequenceChunk:
         request = self._requests[chunk.request_id]
         if request.cache is None:
             request.cache = allocate_kv_cache(

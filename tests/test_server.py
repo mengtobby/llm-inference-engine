@@ -129,3 +129,76 @@ def test_concurrent_requests_and_stop(model):
         ).json()
         assert stopped["choices"][0]["finish_reason"] == "stop"
         assert stopped["choices"][0]["token_ids"] == [first]
+
+
+def test_out_of_range_seed_is_a_400(model):
+    weights, config = model
+    with TestClient(create_app(LLMEngine(weights, config))) as client:
+        for seed in (2**64, -(2**63) - 1):
+            response = client.post("/v1/completions", json={"prompt": [1], "seed": seed})
+            assert response.status_code == 400
+            assert "seed" in response.json()["error"]["message"]
+        assert client.post("/v1/completions", json={"prompt": [1], "seed": 2**64 - 1}).is_success
+
+
+def test_engine_failure_gives_error_body_and_event(model):
+    weights, config = model
+    engine = LLMEngine(weights, config)
+
+    def broken():
+        raise ValueError("broken step")
+
+    engine.step = broken
+    body = {"prompt": [1], "max_tokens": 2, "temperature": 0}
+    with TestClient(create_app(engine)) as client:
+        response = client.post("/v1/completions", json=body)
+        assert response.status_code == 500
+        assert response.json()["error"] == {"message": "broken step", "type": "server_error"}
+        lines = client.post("/v1/completions", json={**body, "stream": True}).text.splitlines()
+        events = [line for line in lines if line.startswith("data: ")]
+        assert json.loads(events[-2][6:])["error"]["type"] == "server_error"
+        assert events[-1] == "data: [DONE]"
+
+
+def test_non_streaming_disconnect_aborts_and_frees_cache(model):
+    import asyncio
+
+    from minivllm.sampling import GREEDY
+    from minivllm.server import AsyncEngine, collect_until_disconnect
+
+    async def run():
+        weights, config = model
+        engine = LLMEngine(weights, config)
+        bridge = AsyncEngine(engine)
+        await bridge.start()
+        calls = 0
+
+        async def gone_after_first_poll():
+            nonlocal calls
+            calls += 1
+            return calls > 1
+
+        async def chunks():
+            async for output in bridge.generate([1], 200, GREEDY, ignore_eos=True):
+                yield {"output": output}
+
+        assert await collect_until_disconnect(chunks(), gone_after_first_poll) is None
+        for _ in range(200):
+            await asyncio.sleep(0.01)
+            if not engine.has_unfinished():
+                break
+        assert not engine.has_unfinished()
+        assert engine.stats().reserved_cache_tokens == 0
+
+        async def connected():
+            return False
+
+        done = await collect_until_disconnect(chunks_of(bridge, 2), connected)
+        assert len(done) == 2
+        await bridge.stop()
+
+    async def chunks_of(bridge, count):
+        async for output in bridge.generate([1], count, GREEDY, ignore_eos=True):
+            yield {"output": output}
+
+    asyncio.run(run())
