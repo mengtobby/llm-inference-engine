@@ -202,3 +202,26 @@ def test_non_streaming_disconnect_aborts_and_frees_cache(model):
             yield {"output": output}
 
     asyncio.run(run())
+
+
+def test_stop_token_text_is_not_shown(model, tmp_path_factory):
+    from minivllm.tokenizer import load_tokenizer
+
+    weights, config = model
+    tokenizer = load_tokenizer(make_tiny_model_dir(tmp_path_factory.mktemp("stoptext"), seed=42))
+    # A prompt whose first two greedy tokens differ, so stopping on the second is unambiguous.
+    prompt, tokens = next(
+        ([p], t)
+        for p in range(4, 256)
+        if len(set((t := generate(weights, config, [p], 3).token_ids)[:2])) == 2
+    )
+    engine = LLMEngine(weights, config, stop_ids=[tokens[1]])
+    body = {"prompt": prompt, "max_tokens": 3, "temperature": 0}
+    with TestClient(create_app(engine, tokenizer)) as client:
+        choice = client.post("/v1/completions", json=body).json()["choices"][0]
+        assert choice["finish_reason"] == "stop"
+        assert choice["token_ids"] == list(tokens[:2])
+        assert choice["text"] == tokenizer.decode(tokens[:1])
+        lines = client.post("/v1/completions", json={**body, "stream": True}).text.splitlines()
+        chunks = [json.loads(line[6:]) for line in lines if line.startswith("data: {")]
+        assert "".join(c["choices"][0]["text"] for c in chunks) == tokenizer.decode(tokens[:1])

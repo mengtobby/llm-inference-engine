@@ -239,12 +239,15 @@ def create_app(
                 prompt, body.max_tokens, params, body.seed, body.ignore_eos
             ):
                 ids.extend(output.new_token_ids)
+                # Like OpenAI/vLLM, the stop token (e.g. <|im_end|>) stays in token_ids but its
+                # text is never shown.
+                shown = ids[:-1] if output.finish_reason == "stop" else ids
                 text = ""
                 if tokenizer is not None:
                     text = (
-                        tokenizer.decode(ids)[len(printed) :]
+                        tokenizer.decode(shown)[len(printed) :]
                         if output.finished
-                        else new_text(tokenizer, ids, printed)
+                        else new_text(tokenizer, shown, printed)
                     )
                     printed += text
                 choice = {

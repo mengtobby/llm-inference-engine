@@ -1,0 +1,39 @@
+{
+  "machine": {
+    "platform": "Windows-11-10.0.26300-SP0",
+    "processor": "Intel64 Family 6 Model 189 Stepping 1, GenuineIntel",
+    "torch_version": "2.15.0+cpu",
+    "threads": 8
+  },
+  "history_tokens": 80,
+  "rows": [
+    {
+      "batch": 1,
+      "shared_work_ms": 57.15400003828108,
+      "decode_step_ms": 62.23069992847741,
+      "per_request_attention_ms": 5.076699890196323,
+      "tokens_per_s": 16.069239156064672
+    },
+    {
+      "batch": 4,
+      "shared_work_ms": 83.525899797678,
+      "decode_step_ms": 111.197599908337,
+      "per_request_attention_ms": 27.671700110659003,
+      "tokens_per_s": 35.97199942532305
+    },
+    {
+      "batch": 8,
+      "shared_work_ms": 103.24510000646114,
+      "decode_step_ms": 183.05870005860925,
+      "per_request_attention_ms": 79.8136000521481,
+      "tokens_per_s": 43.70182896217808
+    },
+    {
+      "batch": 16,
+      "shared_work_ms": 128.72869987040758,
+      "decode_step_ms": 252.55330000072718,
+      "per_request_attention_ms": 123.8246001303196,
+      "tokens_per_s": 63.352963512866125
+    }
+  ]
+}
