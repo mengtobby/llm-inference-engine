@@ -1,4 +1,6 @@
+import asyncio
 import json
+import time
 
 import pytest
 from fastapi.testclient import TestClient
@@ -9,6 +11,17 @@ from minivllm.engine import LLMEngine
 from minivllm.generation import generate
 from minivllm.server import create_app
 from minivllm.weights import load_weights
+
+
+async def wait_until_idle(engine: LLMEngine, timeout_s: float = 10.0) -> None:
+    """Wait in real time, not a count of sleeps.
+
+    An abort is applied only after the step in flight finishes, and asyncio.sleep(0.001) lasts
+    ~1 ms on Linux but ~15 ms on Windows, so iteration-count budgets differ 15x per platform.
+    """
+    deadline = time.monotonic() + timeout_s
+    while engine.has_unfinished() and time.monotonic() < deadline:
+        await asyncio.sleep(0.01)
 
 
 @pytest.fixture(scope="module")
@@ -74,10 +87,7 @@ def test_async_abort_and_recovery(model):
         stream = bridge.generate([1], 20, GREEDY)
         await anext(stream)
         await stream.aclose()
-        for _ in range(100):
-            await asyncio.sleep(0.001)
-            if not engine.has_unfinished():
-                break
+        await wait_until_idle(engine)
         assert not engine.has_unfinished()
         assert engine.stats().reserved_cache_tokens == 0
         original = engine.step
@@ -183,10 +193,7 @@ def test_non_streaming_disconnect_aborts_and_frees_cache(model):
                 yield {"output": output}
 
         assert await collect_until_disconnect(chunks(), gone_after_first_poll) is None
-        for _ in range(200):
-            await asyncio.sleep(0.01)
-            if not engine.has_unfinished():
-                break
+        await wait_until_idle(engine)
         assert not engine.has_unfinished()
         assert engine.stats().reserved_cache_tokens == 0
 
