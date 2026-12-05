@@ -174,7 +174,7 @@ tokens, the math itself becomes the limit (**compute-bound**).
 - Work per token ≈ 2 operations per weight ≈ 2 × 494M ≈ **1 GFLOP**. At 299 GFLOP/s that is
   **~3.3 ms**: the compute floor.
 - Data per pass ≈ 494M weights × 4 bytes ≈ **2 GB**. At ~46 GB/s that is **~43 ms**: the memory
-  floor. Measured 62 ms for one token, so one token is memory-bound (13× above the compute floor).
+  floor. Measured 62 ms for one token, so one token is memory-bound (~19× the compute floor; the memory floor alone is 13× it).
 - **Arithmetic intensity** (operations per byte read) with T tokens ≈ 2T / 4 = T/2. The machine
   balance is 299 / 46 ≈ 6.5 operations per byte, so the switch should happen around **T ≈ 13**.
   Measured: between 4 and 16.

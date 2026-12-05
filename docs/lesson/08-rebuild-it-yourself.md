@@ -1,0 +1,179 @@
+# Chapter 8: Rebuild it yourself
+
+If you can rebuild something from an empty folder, you understand it. This chapter is the build
+order, with the test that proves each step before moving on, and the traps this project actually
+fell into. Use it as a study plan (rebuild in a scratch folder) or as an interview answer to
+"how would you build an inference engine?".
+
+The rule at every step: **write the test against a trusted reference first, then the code.**
+
+---
+
+## Step 0: Setup (30 minutes)
+
+```bash
+uv init --package minivllm      # src/ layout, pyproject.toml
+uv add torch safetensors huggingface-hub tokenizers
+uv add --dev pytest pytest-cov ruff transformers     # transformers = test oracle only
+```
+
+- Pin the model revision (a commit hash) so the reference never drifts.
+- Download `Qwen/Qwen2.5-0.5B-Instruct`: `config.json`, `generation_config.json`,
+  `model.safetensors`, `tokenizer.json`, `tokenizer_config.json`.
+- Mark real-weight tests `@pytest.mark.model` and skip them when the files are absent, so CI works
+  without weights.
+
+## Step 1: Config (config.py)
+
+Parse `config.json` into a frozen dataclass. Validate: positive integers, heads divisible by KV
+heads, even head_dim; reject unsupported features (rope scaling, sliding window, other model types).
+
+**Test**: parse the real config; each invalid variant raises a clear error.
+
+## Step 2: Tiny oracle checkpoints (tests/hf_oracle.py)
+
+Before any model code, build the test harness: create a `transformers.Qwen2ForCausalLM` with tiny
+sizes (3 layers, hidden 64, 4 heads, 2 KV heads, vocab 256), **randomise every parameter including
+biases and norm weights**, `save_pretrained` it to a temp folder. Write a hook-based helper that
+records HF's per-layer outputs.
+
+## Step 3: Weights (weights.py)
+
+`expected_shapes(config)` → dict name → shape. `load_weights`: open with `safe_open`, check
+missing / unexpected / wrong-shaped tensors, convert to fp32, pack into frozen dataclasses.
+Share the embedding tensor as `lm_head` when tied. Precompute RoPE tables here.
+
+**Test**: load the tiny checkpoint; parameter count equals HF's; a corrupted or incomplete file
+fails loudly.
+
+## Step 4: The layers (layers.py), one at a time, each against HF
+
+| Function | Reference to compare with | Trap |
+|---|---|---|
+| `linear(x, w, b)` = `x @ w.T + b` | `torch.nn.functional.linear` | weights are `[out, in]` |
+| `rms_norm` | `Qwen2RMSNorm` | compute in fp32 |
+| `build_rope_tables`, `apply_rope` | HF `apply_rotary_pos_emb` | **split-half**, not interleaved; tables in fp32 |
+| `stable_softmax` | `torch.softmax` | subtract the row max |
+| `causal_mask(q_pos, k_pos)` | a triangle when positions are 0..T−1 | must be position-based |
+| `gqa_attention` | a plain reference that copies K/V (`repeat_interleave`) | head h uses KV head h // group; **no K/V copy** in yours |
+| `swiglu_mlp` | `Qwen2MLP` | `down(silu(gate(x)) * up(x))` |
+
+Add the profiler test now: no allocation as large as a group-size × K copy.
+
+## Step 5: The forward pass (model.py)
+
+`forward(weights, config, token_ids, positions)`: embed → 24 × (pre-norm attention + residual,
+pre-norm MLP + residual) → final norm → `@ lm_head.T`. Positions are an explicit input.
+
+**Tests (tiny models)**: per-layer outputs and logits within 1e-5 of HF; same argmax; 20-token greedy
+identical; parametrise GQA group sizes 1, 2, 3 and tied/untied heads. Non-default positions (an
+offset) match HF given the same `position_ids`.
+
+**Tests (real model)**: on 5 prompts (single token, short, chat, ~500 tokens, Unicode): logits
+within 1e-3, same argmax everywhere, 50-token greedy identical.
+
+**Mutation check**: switch RoPE to interleaved and confirm tests fail.
+
+If the real-model tolerance fails, **measure** before changing it: find the largest activations,
+compute the fp32 ULP there, compare HF's eager vs SDPA disagreement (Chapter 3).
+
+## Step 6: Tokenizer and chat format (tokenizer.py, hub.py)
+
+Wrap `tokenizers.Tokenizer` (`add_special_tokens=False`; decode keeping special tokens). `format_chat`
+builds ChatML and inserts Qwen's default system prompt when none is given. Read stop IDs from
+`generation_config.json` (`eos_token_id`: 151645 `<|im_end|>` and 151643 `<|endoftext|>`).
+
+**Test**: token IDs and chat text identical to HF's `AutoTokenizer` and `apply_chat_template`.
+
+## Step 7: KV cache (kv_cache.py) and `forward_with_cache` (model.py)
+
+Preallocated `[layers, max_len, kv_heads, head_dim]` K and V buffers + length. `write` copies in
+place and returns the full-history views; `advance` returns a new value. Validate before writing.
+`forward_with_cache` requires positions `cache.length ..`, writes K/V **after RoPE**, attends over
+the history with key positions `0..n`, advances once after all layers, and computes logits only for
+`logit_positions`.
+
+**Tests**: prefill + decode logits at every step = a full `forward` of the same text; chunked
+prefill (5, 3, 1 tokens) = one prefill; a failed write leaves buffers untouched; overflow raises.
+
+## Step 8: Sampling (sampling.py)
+
+`SamplingParams(temperature, top_k, top_p)`, self-validating; T = 0 → argmax. `filter_logits`:
+shift by max, divide by T, top-k mask, top-p mask (keep where `cumsum(probs) − probs < top_p`). `sample_next` with a
+per-request `torch.Generator`.
+
+**Tests**: same seed → same output; tiny temperature → greedy (no NaN); never outside top-k/top-p;
+20,000 seeded draws match probabilities within 0.02; a case where the dial order changes the answer.
+
+## Step 9: Generation loop and CLI (generation.py, generate.py)
+
+`validate_request` up front (including prompt + new tokens ≤ 32,768); allocate
+`prompt + max_new − 1` slots; prefill, then one token per step; yield the stop token, then stop.
+Stream text with `new_text` (hold back on U+FFFD).
+
+**Tests**: cached = no-cache = HF greedy; stop mid-sequence on both paths; position limit refused
+before any output. **Benchmark**: no-cache vs cache at prompt 16/128/512 (Chapter 5 table).
+
+## Step 10: Batched forward (batch_model.py)
+
+`SequenceChunk(token_ids, cache, needs_logits)`; `forward_batch` concatenates tokens and positions,
+runs row-wise parts once, splits Q/K/V by chunk lengths for per-request cache write + attention,
+concatenates, continues; logits only at each sampling chunk's last row. Validate all chunks
+(including "no shared cache buffers") before any write.
+
+**Test**: a batch mixing prompt chunks and decode tokens = each request alone through
+`forward_with_cache` (logits ≤ 1e-5, identical caches).
+
+## Step 11: Scheduler (scheduler.py), pure Python
+
+Known/computed counters; running first, then FCFS admission under `max_num_seqs`, token budget,
+and worst-case reservation (`prompt + max_new − 1`); chunked prefill; head-of-line blocking;
+`static` policy for comparison.
+
+**Tests**: hand-traced cases (like Chapter 6's table) and a simulation asserting the limits at
+every step.
+
+## Step 12: Engine (engine.py)
+
+`add_request` (validate, own generator), `step` (schedule → lazily allocate caches → forward_batch
+→ per-request sampling → finish on stop/length or append), `abort_request`, `stats`, `drain`.
+
+**Tests**: for many requests under batch 1, tiny budgets, tight memory, static policy, mid-run
+arrivals, greedy and seeded: every request's tokens = Phase 2 `generate`. Real model: the 5 prompts
+batched = Phase 2 greedy.
+
+## Step 13: Server (server.py)
+
+`AsyncEngine` (pending list + aborts + per-request queues + one loop task running `step` via
+`to_thread`, shielded; abort in `generate`'s `finally`); FastAPI `/health` and `/v1/completions`
+(pydantic strict types, 400 on ValueError, SSE `data:` chunks + `[DONE]`, usage in the final
+chunk, stop-token text hidden, error event mid-stream, 500 non-streaming, disconnect polling).
+
+**Tests**: with the tiny model in-process (FastAPI's `TestClient`, no network): formats, validation,
+streamed = non-streamed = engine, concurrency, a failing step, disconnect frees the reservation.
+
+## Step 14: Load generator and benchmarks (loadgen.py, serving_bench.py, benchmarks/)
+
+Async httpx client; closed loop (semaphore) and open loop (exponential gaps); per-request
+timestamps; TTFT/TPOT/ITL/E2E with interpolated percentiles; error records (including SSE error
+events). Benchmarks: batch sizes, policies, server at concurrency 1/4/16, step breakdown. Warm up
+first.
+
+---
+
+## The traps this project actually hit
+
+| Trap | Symptom | Fix | Lesson |
+|---|---|---|---|
+| Hidden 7× K/V copy in attention | Correct numbers, wasted memory traffic | Fold query groups into rows | Profile; correct ≠ efficient |
+| Tolerance picked before measuring | 1.5e-4 "failure" on correct code | Derive 1e-3 from fp32 ULP at activation scale | Tolerances come from the format and the data |
+| Wrong RoPE layout (mutation test) | Fluent garbage, logits off by ~2 | Split-half, as trained | Test against the reference, not by eye |
+| Sampling dial order untested | Swapping temperature/top-p passed all tests | Test with numbers where order matters | Tests must be able to fail |
+| Tiny temperature | 1e-39 overflowed to inf → NaN | Shift by max before dividing | Edge cases in numerics |
+| Position limit checked late | Streamed half an answer then crashed | Validate before generating | Fail fast at the boundary |
+| One cache slot wasted per request | Inflated memory numbers | `prompt + max_new − 1` | Count exactly when you measure waste |
+| No benchmark warm-up | First configuration paid start-up costs, inflating speedup | Warm-up run | Fair baselines |
+| Stop token text shown | Real answers ended with `<|im_end|>` | Hide its text, keep its ID | Run the real thing end to end |
+| Non-streaming disconnects | Abandoned requests kept seats and memory | Poll `is_disconnected` | Every resource needs a release path |
+| SSE error events counted as success | Failed requests inflated throughput | Treat `{"error": …}` events as errors | Measurement code needs tests too |
+| `--basetemp` in pipeline gates | Test temp folders undeletable by the verifier | Use pytest's default temp | (Tooling) sandbox permissions differ per account |

@@ -138,7 +138,8 @@ The key idea: **the cache must change speed, never answers.**
 2. **At every decode step, cached scores match a full recompute** of the same text (≤ 1e-5 on
    tiny models, ≤ 1e-3 on the real one, the D-012 bar). This catches off-by-one position bugs
    even when the top token happens to still agree.
-3. **Chunked prefill** (5 tokens, then 3, then 1) gives identical results to one big prefill.
+3. **Chunked prefill** (5 tokens, then 3, then 1): each chunk's scores match a full recompute of
+   the text so far.
 4. **Sampling**: same seed → same output; extremely low temperature → greedy; top-k / top-p never
    pick outside their sets; over 20,000 seeded draws, token frequencies match their probabilities
    within 0.02; a case where temperature-before-top-p and top-p-before-temperature give different

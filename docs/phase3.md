@@ -243,13 +243,14 @@ prompts, 32 new tokens, closed loop at concurrency 1, 4 and 16.
    generator sharing the same CPU cost a little.
 2. **Each user's words come 3.8× slower** (TPOT 63 → 239 ms). That is the throughput/latency
    trade-off: everyone shares the same steps, and steps with more requests take longer.
-3. **TTFT at 16 users is 2.5 s.** All 16 prompts arrive at once: 1,024 prompt tokens, but the
-   step budget is 512, so the prompts need two big prefill steps (roughly 1.2 s each, judging by
-   the TTFT). The second half
-   of the users wait for both.
-4. **ITL p99 of 1.4 s at 16 users is a stall.** The users whose prompts were done in the first
-   prefill step got their first word, then had to wait for the second prefill step before their
-   second word. This is *prefill–decode interference*. Chunked prefill with a *smaller* budget
+3. **TTFT at 16 users: median 2.5 s.** The 16 prompts (1,024 tokens) don't fit one 512-token
+   step, and requests already running spend part of each step's budget on their decode tokens,
+   so prefill takes two to three large steps. TTFT is skewed (mean 1.9 s, median 2.46 s, p90
+   2.66 s): a few early arrivals got their first word quickly, and most waited through several
+   large prefill steps. (Inferred from the scheduler rules and this distribution, not timed per
+   step.)
+4. **ITL p99 of 1.4 s at 16 users is a stall.** Users whose first word came early then had to
+   wait through the later large prefill steps before their next word. This is *prefill–decode interference*. Chunked prefill with a *smaller* budget
    shortens such stalls (at the cost of slower prompt processing). Production servers tune
    exactly this knob.
 5. With 1 user, TTFT is 232 ms (prefill of 64 tokens plus HTTP), and TPOT is the familiar Phase 2
@@ -310,7 +311,7 @@ Everything the engine hands out is immutable.
    (within 1e-5 on tiny models), and leave identical caches.
 2. **Engine vs Phase 2, token for token.** Many requests with different prompt and answer
    lengths, greedy and seeded random sampling, under every scheduler setting: batch 1, a tiny
-   token budget that forces chunked prefill, memory so tight only two requests fit, static mode,
+   token budget that forces chunked prefill, memory so tight that requests must wait for others to finish, static mode,
    and requests arriving mid-run. Every request's tokens equal Phase 2's `generate`.
 3. **Real model.** The five standard prompts (short, chat, long 494-token, Unicode...) submitted
    together produce exactly Phase 2's greedy tokens. Since Phase 2 matches Hugging Face, Phase 3
@@ -323,9 +324,10 @@ Everything the engine hands out is immutable.
    disconnected client's request is aborted and its memory freed; the stop token's text
    (`<|im_end|>`) is not returned.
 6. **Load generator.** Percentile maths on hand-computed numbers; an end-to-end run against the
-   in-process server; error records from a failing server.
+   in-process server; error records from a failing server, including an error event sent
+   mid-stream (added in the polish pass after Phase 3: such events used to count as successes).
 
-Totals: 200 tests (172 fast, run in CI on every push; 28 need the real model). Coverage 95%.
+Totals: 201 tests (173 fast, run in CI on every push; 28 need the real model). Coverage 95%.
 
 An independent reviewer (a fresh AI session that saw only the code and the decisions) approved
 the work with no blocking issues; its six non-blocking findings were all fixed (seed range

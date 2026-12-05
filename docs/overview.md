@@ -2,7 +2,9 @@
 
 This is the map. Each phase has its own detailed explainer ([Phase 1](phase1.md),
 [Phase 2](phase2.md), [Phase 3](phase3.md)); this page shows how the pieces connect, by following
-one request from the moment someone sends it to the moment the last word comes back.
+one request from the moment someone sends it to the moment the last word comes back. For the full
+course (theory, code walkthroughs, exercises, interview preparation), see
+[docs/lesson/](lesson/README.md).
 
 Read it top to bottom once. Every term is defined the first time it appears.
 
