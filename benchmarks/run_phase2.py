@@ -17,6 +17,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--threads", type=int, default=8)
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--quick", action="store_true")
+    parser.add_argument("--device", default="cpu")
     parser.add_argument(
         "--output-dir", type=Path, default=Path(__file__).resolve().parent / "results"
     )
@@ -26,7 +27,7 @@ def main(argv: list[str] | None = None) -> int:
     torch.set_num_threads(args.threads)
     directory = find_model_dir()
     config = load_config(directory)
-    weights = load_weights(directory, config)
+    weights = load_weights(directory, config, device=args.device)
     forward_rows = bench_forward(
         weights, config, [1, 4] if args.quick else [1, 4, 16, 64, 256, 512], repeats=args.repeats
     )

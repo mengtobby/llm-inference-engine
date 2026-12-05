@@ -88,7 +88,9 @@ def flatten_server_row(row: dict) -> dict:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--threads", type=int, default=8)
-    parser.add_argument("--output-dir", default="benchmarks/results")
+    parser.add_argument(
+        "--output-dir", type=Path, default=Path(__file__).resolve().parent / "results"
+    )
     parser.add_argument("--quick", action="store_true")
     parser.add_argument("--skip-server", action="store_true")
     parser.add_argument("--device", default="cpu")
@@ -140,7 +142,7 @@ def main(argv: list[str] | None = None) -> int:
     if server:
         markdown += "\n\n## Server\n\n" + to_markdown([flatten_server_row(r) for r in server])
     markdown += "\n"
-    out = Path(args.output_dir)
+    out = args.output_dir
     out.mkdir(parents=True, exist_ok=True)
     (out / "phase3.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
     (out / "phase3.md").write_text(markdown, encoding="utf-8")

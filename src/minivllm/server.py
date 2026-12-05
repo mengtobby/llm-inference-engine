@@ -7,6 +7,7 @@ import logging
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager, suppress
+from dataclasses import dataclass
 from uuid import uuid4
 
 import torch
@@ -25,23 +26,41 @@ from minivllm.tokenizer import Tokenizer, load_tokenizer
 from minivllm.weights import load_weights
 
 
+@dataclass(frozen=True)
+class _PendingRequest:
+    """A request accepted by the web layer, waiting to be added between engine steps."""
+
+    request_id: str
+    prompt_ids: tuple[int, ...]
+    max_new_tokens: int
+    params: SamplingParams
+    seed: int | None
+    ignore_eos: bool
+
+
 class AsyncEngine:
-    """Serialize engine mutations around a single worker-thread step."""
+    """Serialize engine mutations around a single worker-thread step.
+
+    The event loop never touches the engine while a step runs: new requests and aborts are queued
+    and applied by the loop task between steps, and each request's outputs go to its own queue.
+    """
 
     def __init__(self, engine: LLMEngine):
         self.engine = engine
         self.stats = engine.stats()
-        self._pending: list[tuple] = []
+        self._pending: list[_PendingRequest] = []
         self._aborts: list[str] = []
         self._queues: dict[str, asyncio.Queue] = {}
         self._event = asyncio.Event()
         self._task: asyncio.Task | None = None
 
     async def start(self) -> None:
+        """Start the background step loop (idempotent)."""
         if self._task is None:
             self._task = asyncio.create_task(self._loop())
 
     async def stop(self) -> None:
+        """Cancel the loop, then fail and abort every request still in flight."""
         if self._task is not None:
             self._task.cancel()
             with suppress(asyncio.CancelledError):
@@ -72,12 +91,13 @@ class AsyncEngine:
         seed: int | None = None,
         ignore_eos: bool = False,
     ) -> AsyncIterator[RequestOutput]:
+        """Queue a request and yield its outputs; leaving early (disconnect) aborts it."""
         self.validate(prompt_ids, max_new_tokens, params, seed)
         request_id = uuid4().hex
         queue: asyncio.Queue = asyncio.Queue()
         self._queues[request_id] = queue
         self._pending.append(
-            (request_id, tuple(prompt_ids), max_new_tokens, params, seed, ignore_eos)
+            _PendingRequest(request_id, tuple(prompt_ids), max_new_tokens, params, seed, ignore_eos)
         )
         self._event.set()
         finished = False
@@ -97,18 +117,29 @@ class AsyncEngine:
                 self._event.set()
 
     def _apply_pending(self) -> None:
-        for request_id, prompt, count, params, seed, ignore_eos in self._pending:
-            if request_id in self._queues:
-                try:
-                    self.engine.add_request(prompt, count, params, seed, request_id, ignore_eos)
-                except Exception as exc:
-                    self._queues[request_id].put_nowait(RuntimeError(str(exc)))
+        """Hand queued requests and aborts to the engine (only ever called between steps)."""
+        for pending in self._pending:
+            queue = self._queues.get(pending.request_id)
+            if queue is None:  # the client left before its request reached the engine
+                continue
+            try:
+                self.engine.add_request(
+                    pending.prompt_ids,
+                    pending.max_new_tokens,
+                    pending.params,
+                    pending.seed,
+                    pending.request_id,
+                    pending.ignore_eos,
+                )
+            except Exception as exc:
+                queue.put_nowait(RuntimeError(str(exc)))
         self._pending.clear()
         for request_id in self._aborts:
             self.engine.abort_request(request_id)
         self._aborts.clear()
 
     async def _loop(self) -> None:
+        """Apply pending work, run one step in a worker thread, route outputs; sleep when idle."""
         while True:
             self._event.clear()
             self._apply_pending()
@@ -137,6 +168,11 @@ class AsyncEngine:
 
 
 class CompletionRequest(BaseModel):
+    """The OpenAI /v1/completions fields we support, plus vLLM's top_k, seed and ignore_eos.
+
+    `stream_options` is accepted for client compatibility; usage is always in the final chunk.
+    """
+
     prompt: StrictStr | list[StrictInt]
     max_tokens: StrictInt = 16
     temperature: float = 1.0
@@ -185,6 +221,7 @@ async def collect_until_disconnect(
 
 
 def _usage(output: RequestOutput) -> dict:
+    """OpenAI-style token counts."""
     return {
         "prompt_tokens": output.num_prompt_tokens,
         "completion_tokens": output.num_output_tokens,

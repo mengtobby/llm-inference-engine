@@ -106,7 +106,8 @@ def _validate_inputs(
         raise ValueError("token_ids must be within the vocabulary")
 
 
-def _validate_cache(cache: KVCache, weights: ModelWeights, config: ModelConfig) -> None:
+def validate_cache(cache: KVCache, weights: ModelWeights, config: ModelConfig) -> None:
+    """Reject a cache whose shape, device, dtype or length does not fit this model."""
     expected = (config.num_layers, config.num_kv_heads, config.head_dim)
     for buffer in (cache.keys, cache.values):
         if (
@@ -130,7 +131,7 @@ def forward_with_cache(
 ) -> tuple[Tensor, KVCache]:
     """Process new tokens and return selected logits with an advanced cache value."""
     _validate_inputs(weights, config, token_ids, positions)
-    _validate_cache(cache, weights, config)
+    validate_cache(cache, weights, config)
     count = token_ids.numel()
     positions = positions.to(torch.int64)
     if not torch.equal(

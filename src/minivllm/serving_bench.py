@@ -4,29 +4,38 @@ import statistics
 import time
 from collections.abc import Sequence
 
+from minivllm.config import ModelConfig
 from minivllm.engine import LLMEngine, drain
-from minivllm.loadgen import make_prompts, percentile
+from minivllm.loadgen import ORDINARY_VOCAB_SIZE, make_prompts, percentile
 from minivllm.scheduler import SchedulerConfig
+from minivllm.weights import ModelWeights
 
 # Same per-step token budget as the server default, so engine and server numbers are comparable.
 TOKEN_BUDGET = SchedulerConfig().max_num_batched_tokens
-# Qwen2.5's ordinary vocabulary ends here; higher ids are special or untrained padding tokens.
-ORDINARY_VOCAB = 151643
 
 
-def prompt_vocab(config) -> int:
+def prompt_vocab(config: ModelConfig) -> int:
     """Random prompts use ordinary tokens only."""
-    return min(config.vocab_size, ORDINARY_VOCAB)
+    return min(config.vocab_size, ORDINARY_VOCAB_SIZE)
 
 
-def _engine(weights, config, batch, num_requests, prompt_len, longest, policy):
+def _engine(
+    weights: ModelWeights,
+    config: ModelConfig,
+    batch: int,
+    num_requests: int,
+    prompt_len: int,
+    longest: int,
+    policy: str,
+) -> LLMEngine:
+    """An engine whose cache limit fits every request at once, so only `batch` limits it."""
     limits = SchedulerConfig(
         batch, max(batch, TOKEN_BUDGET), num_requests * (prompt_len + longest - 1), policy
     )
     return LLMEngine(weights, config, limits)
 
 
-def _warmup(weights, config) -> None:
+def _warmup(weights: ModelWeights, config: ModelConfig) -> None:
     """Run one small batch first so one-time start-up costs never land in a measurement (D-016)."""
     engine = _engine(weights, config, 2, 2, 4, 2, "continuous")
     for prompt in make_prompts(2, 4, prompt_vocab(config), 1):
@@ -35,7 +44,12 @@ def _warmup(weights, config) -> None:
 
 
 def bench_batch_sizes(
-    weights, config, batch_sizes: Sequence[int], num_requests: int, prompt_len: int, new_tokens: int
+    weights: ModelWeights,
+    config: ModelConfig,
+    batch_sizes: Sequence[int],
+    num_requests: int,
+    prompt_len: int,
+    new_tokens: int,
 ) -> list[dict[str, object]]:
     """Measure identical workloads at different maximum batch sizes."""
     prompts = make_prompts(num_requests, prompt_len, prompt_vocab(config), 0)
@@ -65,8 +79,8 @@ def bench_batch_sizes(
 
 
 def bench_policies(
-    weights,
-    config,
+    weights: ModelWeights,
+    config: ModelConfig,
     num_requests: int,
     prompt_len: int,
     output_lengths: Sequence[int],

@@ -42,20 +42,26 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--threads", type=int, default=8)
     parser.add_argument("--repeats", type=int, default=7)
-    parser.add_argument("--output-dir", default="benchmarks/results")
+    parser.add_argument("--device", default="cpu")
+    parser.add_argument(
+        "--output-dir", type=Path, default=Path(__file__).resolve().parent / "results"
+    )
     args = parser.parse_args(argv)
+    if args.threads < 1 or args.repeats < 1:
+        parser.error("threads and repeats must be positive")
     torch.set_num_threads(args.threads)
     directory = find_model_dir()
     config = load_config(directory)
-    weights = load_weights(directory, config)
+    weights = load_weights(directory, config, device=args.device)
+    device = weights.embed.device
     rows = []
     for batch in (1, 4, 8, 16):
-        ids = torch.full((batch,), 5)
-        plain = _median_ms(
-            lambda ids=ids: forward(weights, config, ids, torch.arange(len(ids))), args.repeats
-        )
+        ids = torch.full((batch,), 5, device=device)
+        positions = torch.arange(batch, device=device)
+        plain = _median_ms(partial(forward, weights, config, ids, positions), args.repeats)
         caches = [
-            replace(allocate_kv_cache(config, HISTORY + 1), length=HISTORY) for _ in range(batch)
+            replace(allocate_kv_cache(config, HISTORY + 1, device=device), length=HISTORY)
+            for _ in range(batch)
         ]
         chunks = [SequenceChunk((5,), cache, True) for cache in caches]
         run_step = partial(forward_batch, weights, config, chunks)
@@ -69,7 +75,7 @@ def main(argv: list[str] | None = None) -> int:
                 "tokens_per_s": batch / step * 1000,
             }
         )
-    out = Path(args.output_dir)
+    out = args.output_dir
     out.mkdir(parents=True, exist_ok=True)
     result = {"machine": machine_info(), "history_tokens": HISTORY, "rows": rows}
     (out / "phase3_step_breakdown.json").write_text(json.dumps(result, indent=2), encoding="utf-8")

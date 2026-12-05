@@ -9,7 +9,7 @@ from torch import Tensor
 from minivllm.config import ModelConfig
 from minivllm.kv_cache import KVCache
 from minivllm.layers import apply_rope, gqa_attention, linear, rms_norm, swiglu_mlp
-from minivllm.model import _validate_cache, embed, final_logits
+from minivllm.model import embed, final_logits, validate_cache
 from minivllm.weights import LayerWeights, ModelWeights
 
 
@@ -32,7 +32,7 @@ def _validate(weights: ModelWeights, config: ModelConfig, chunks: Sequence[Seque
             for token in chunk.token_ids
         ):
             raise ValueError("chunk token_ids must contain integer vocabulary IDs")
-        _validate_cache(chunk.cache, weights, config)
+        validate_cache(chunk.cache, weights, config)
         end = chunk.cache.length + len(chunk.token_ids)
         if end > chunk.cache.max_len:
             raise ValueError("cache is full")

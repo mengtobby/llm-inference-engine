@@ -34,6 +34,22 @@ def test_http_error():
     asyncio.run(run())
 
 
+def test_error_event_mid_stream_is_an_error():
+    # The server reports a failed engine step as a final SSE event (its 200 header is already sent).
+    token = '{"choices": [{"text": "a", "token_ids": [7], "finish_reason": null}]}'
+    error = '{"error": {"message": "engine step failed", "type": "server_error"}}'
+    body = f"data: {token}\n\ndata: {error}\n\ndata: [DONE]\n\n"
+
+    async def run():
+        transport = httpx.MockTransport(lambda request: httpx.Response(200, text=body))
+        async with httpx.AsyncClient(transport=transport) as client:
+            records, _ = await run_load("http://test", 1, 2, 3, concurrency=1, client=client)
+        assert records[0].error is not None and "engine step failed" in records[0].error
+        assert summarize(records, 1.0).num_errors == 1
+
+    asyncio.run(run())
+
+
 def test_in_process_streaming(tmp_path):
     from tiny_model import make_tiny_model_dir
 

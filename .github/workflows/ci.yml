@@ -28,8 +28,8 @@ jobs:
 
       - name: Lint
         run: |
-          .venv/bin/python -m ruff check src tests
-          .venv/bin/python -m ruff format --check src tests
+          .venv/bin/python -m ruff check src tests benchmarks
+          .venv/bin/python -m ruff format --check src tests benchmarks
 
       - name: Test
         run: .venv/bin/python -m pytest -q --cov --cov-fail-under=80
