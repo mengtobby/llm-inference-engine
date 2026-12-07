@@ -6,10 +6,11 @@ from uuid import uuid4
 
 import torch
 
-from minivllm.batch_model import SequenceChunk, forward_batch
+from minivllm.block_manager import blocks_needed
 from minivllm.config import ModelConfig
 from minivllm.generation import cache_slots_needed, validate_request
-from minivllm.kv_cache import KVCache, allocate_kv_cache
+from minivllm.paged_cache import allocate_paged_cache
+from minivllm.paged_model import PagedChunk, forward_paged
 from minivllm.sampling import GREEDY, SamplingParams, make_generator, sample_next
 from minivllm.scheduler import ScheduledChunk, Scheduler, SchedulerConfig
 from minivllm.weights import ModelWeights
@@ -40,6 +41,9 @@ class EngineStats:
     used_cache_tokens: int
     reserved_cache_bytes: int
     steps: int
+    allocated_cache_tokens: int
+    num_preemptions: int
+    recomputed_tokens: int
 
 
 @dataclass
@@ -50,11 +54,12 @@ class _Request:
     generator: torch.Generator
     ignore_eos: bool
     generated: list[int] = field(default_factory=list)
-    cache: KVCache | None = None
 
 
 class LLMEngine:
-    """Run batches on one thread; request bookkeeping is mutable under D-022.
+    """Run batches on a shared paged pool; preempted requests recompute their history.
+
+    Request bookkeeping is mutable under D-022.
 
     This engine is not thread-safe.
     """
@@ -68,6 +73,13 @@ class LLMEngine:
     ):
         self.weights = weights
         self.config = config
+        self.cache = allocate_paged_cache(
+            config,
+            scheduler_config.num_blocks,
+            scheduler_config.block_size,
+            weights.embed.dtype,
+            weights.embed.device,
+        )
         self.scheduler_config = scheduler_config
         self.stop_ids = frozenset(stop_ids)
         self._scheduler = Scheduler(scheduler_config)
@@ -90,8 +102,11 @@ class LLMEngine:
         if not isinstance(params, SamplingParams):
             raise ValueError("params must be SamplingParams")
         if (
-            cache_slots_needed(len(prompt_ids), max_new_tokens)
-            > self.scheduler_config.max_cache_tokens
+            blocks_needed(
+                cache_slots_needed(len(prompt_ids), max_new_tokens),
+                self.scheduler_config.block_size,
+            )
+            > self.scheduler_config.num_blocks
         ):
             raise ValueError("request exceeds max_cache_tokens")
 
@@ -139,18 +154,14 @@ class LLMEngine:
         del self._requests[request_id]
         return output
 
-    def _chunk(self, chunk: ScheduledChunk) -> SequenceChunk:
+    def _chunk(self, chunk: ScheduledChunk) -> PagedChunk:
         request = self._requests[chunk.request_id]
-        if request.cache is None:
-            request.cache = allocate_kv_cache(
-                self.config,
-                cache_slots_needed(len(request.prompt), request.max_new_tokens),
-                self.weights.embed.dtype,
-                self.weights.embed.device,
-            )
         tokens = request.prompt + tuple(request.generated)
-        return SequenceChunk(
-            tokens[chunk.start : chunk.start + chunk.num_tokens], request.cache, chunk.samples
+        return PagedChunk(
+            tokens[chunk.start : chunk.start + chunk.num_tokens],
+            chunk.start,
+            self._scheduler.block_table(chunk.request_id),
+            chunk.samples,
         )
 
     def _sample(self, request_id: str, logits: torch.Tensor) -> RequestOutput:
@@ -175,9 +186,9 @@ class LLMEngine:
         chunks = self._scheduler.schedule()
         if not chunks:
             return []
-        logits, caches = forward_batch(self.weights, self.config, [self._chunk(c) for c in chunks])
-        for chunk, cache in zip(chunks, caches, strict=True):
-            self._requests[chunk.request_id].cache = cache
+        logits = forward_paged(
+            self.weights, self.config, self.cache, [self._chunk(c) for c in chunks]
+        )
         outputs = []
         row = 0
         for chunk in chunks:
@@ -192,17 +203,19 @@ class LLMEngine:
         return self._scheduler.has_work()
 
     def stats(self) -> EngineStats:
-        """Report scheduler reservations and computed cache lengths."""
+        """Report slots held and used in the shared pool and cumulative preemption work."""
         reserved = self._scheduler.reserved_tokens
-        used = sum(r.cache.length for r in self._requests.values() if r.cache is not None)
-        size = 2 * self.config.num_layers * self.config.num_kv_heads * self.config.head_dim
+        used = self._scheduler.used_tokens
         return EngineStats(
             self._scheduler.num_running,
             self._scheduler.num_waiting,
             reserved,
             used,
-            reserved * size * self.weights.embed.element_size(),
+            reserved * self.cache.bytes_per_token(),
             self._steps,
+            self._scheduler.allocated_tokens,
+            self._scheduler.num_preemptions,
+            self._scheduler.recomputed_tokens,
         )
 
 
