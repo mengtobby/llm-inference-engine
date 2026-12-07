@@ -84,14 +84,25 @@ def main(argv: list[str] | None = None) -> int:
         ("on demand, 1024 slots", SchedulerConfig(16, 512, 1024, block_size=16)),
     ]
     logging.info("Measuring allocation policies")
-    allocation = bench_allocation(weights, config, prompts, 256, stop_ids, limits)
+    allocation = bench_allocation(
+        weights, config, prompts, settings["max_new_tokens"], stop_ids, limits
+    )
     logging.info("Measuring block sizes")
     sizes = [
         (str(b), SchedulerConfig(16, 512, 2048, block_size=b)) for b in settings["block_sizes"]
     ]
-    block_size = bench_allocation(weights, config, prompts, 256, stop_ids, sizes)
+    block_size = bench_allocation(
+        weights, config, prompts, settings["max_new_tokens"], stop_ids, sizes
+    )
     logging.info("Measuring gather cost")
-    gather = bench_gather(weights, config, (1, 16), 256, 16, 7)
+    gather = bench_gather(
+        weights,
+        config,
+        settings["gather_batch_sizes"],
+        settings["history"],
+        settings["gather_block_size"],
+        settings["repeats"],
+    )
     result = {
         "machine": machine_info(),
         "settings": settings,

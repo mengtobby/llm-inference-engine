@@ -25,7 +25,16 @@ def _warmup(weights: ModelWeights, config: ModelConfig) -> None:
     drain(engine)
 
 
-def _allocation_run(weights, config, prompts, max_new_tokens, stop_ids, label, limits):
+def _allocation_run(
+    weights: ModelWeights,
+    config: ModelConfig,
+    prompts: Sequence[Sequence[int]],
+    max_new_tokens: int,
+    stop_ids: Collection[int],
+    label: str,
+    limits: SchedulerConfig,
+) -> tuple[dict[str, object], dict[str, list[int]]]:
+    """Run one workload to completion, sampling occupancy after every step."""
     engine = LLMEngine(weights, config, limits, stop_ids)
     outputs = {str(i): [] for i in range(len(prompts))}
     for i, prompt in enumerate(prompts):
@@ -46,6 +55,7 @@ def _allocation_run(weights, config, prompts, max_new_tokens, stop_ids, label, l
         if stats.reserved_cache_tokens:
             ratios.append(stats.used_cache_tokens / stats.reserved_cache_tokens)
     elapsed = time.perf_counter() - start
+    stats = engine.stats()
     tokens = sum(map(len, outputs.values()))
     row = {
         "label": label,
