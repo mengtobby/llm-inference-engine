@@ -1,7 +1,7 @@
-# How the whole engine fits together (Phases 1–3)
+# How the whole engine fits together (Phases 1–4)
 
 This is the map. Each phase has its own detailed explainer ([Phase 1](phase1.md),
-[Phase 2](phase2.md), [Phase 3](phase3.md)); this page shows how the pieces connect, by following
+[Phase 2](phase2.md), [Phase 3](phase3.md), [Phase 4](phase4.md)); this page shows how the pieces connect, by following
 one request from the moment someone sends it to the moment the last word comes back. For the full
 course (theory, code walkthroughs, exercises, interview preparation), see
 [docs/lesson/](lesson/README.md).
@@ -28,18 +28,20 @@ Three words used everywhere:
 
 ---
 
-## 2. The three phases, as three layers of one building
+## 2. The four phases, as four layers of one building
 
 | Phase | Question it answers | Analogy | Main files |
 |---|---|---|---|
 | 1. Forward pass | "Given text, what are the next-token scores?" | The **kitchen**: the cook who can make a dish | `layers.py`, `model.py`, `weights.py`, `config.py` |
 | 2. KV cache + sampling | "How do I write a whole answer for one person without redoing work?" | The cook's **notepad** (remember what's already done) and **dice** (choose a dish) | `kv_cache.py`, `sampling.py`, `generation.py`, `generate.py` |
 | 3. Continuous batching + server | "How do I serve many people at once?" | The **restaurant**: a front desk, a host deciding who sits where, and a cook who makes many plates per trip | `batch_model.py`, `scheduler.py`, `engine.py`, `server.py`, `loadgen.py` |
+| 4. Paged KV cache | "How do I fit more people into the same memory?" | **One shared notebook**: each diner takes a page at a time from anywhere in it and keeps an index card of their pages, instead of reserving a whole stack of pages up front | `block_manager.py`, `paged_cache.py`, `paged_model.py`, changes in `scheduler.py` and `engine.py` |
 
 Each layer uses the one below it without changing it. Phase 3 never edits the Phase 1 math or
-the Phase 2 cache; it calls them. And each layer is tested against the one below: Phase 1 is
-checked against Hugging Face (the reference implementation), Phase 2 against Phase 1, Phase 3
-against Phase 2.
+the Phase 2 cache; it calls them. Phase 4 swaps *where* the cache lives (one shared pool instead
+of one buffer per request) but calls the same Phase 1 attention. And each layer is tested against
+the one below: Phase 1 is checked against Hugging Face (the reference implementation), Phase 2
+against Phase 1, Phase 3 against Phase 2, Phase 4 against Phases 3 and 2.
 
 ---
 
@@ -82,9 +84,14 @@ requests. Before each step, the scheduler decides what goes in:
    its answer needs exactly 1 token per step.
 2. **Then newcomers are admitted, first come first served**, as long as three limits hold:
    at most 16 requests running, at most 512 tokens in this step's pass, and enough cache memory.
-3. **Memory rule**: a newcomer reserves cache space for its worst case up front
-   (prompt + max tokens − 1 slots). If that doesn't fit, it waits; nobody behind it jumps the
-   line.
+3. **Memory rule (Phase 4)**: cache memory is one shared pool cut into **blocks** of 16 token
+   slots. A request takes blocks only as it actually writes tokens (its prompt first, then one more
+   block every 16 generated tokens), recorded in its **block table** (the list of its blocks). A
+   newcomer is admitted if the blocks for its first chunk are free. If a running request needs a
+   block and none is free, the most recently admitted request is **preempted**: its blocks are
+   freed, it goes back to the front of the line keeping the text it has written, and later its
+   cache is recomputed in one pass. (Phase 3 instead reserved every request's worst case, prompt +
+   max tokens − 1 slots, up front; that rule is still available as a switch for comparison.)
 4. **Long prompts are split ("chunked prefill")**: if a newcomer's prompt is longer than the
    token budget left, only part of it goes this step, the rest next step. This stops one huge
    prompt from freezing everyone else's answers.
@@ -94,7 +101,7 @@ a group and ran it until *everyone* in it finished; a person wanting 5 tokens wa
 person wanting 500, and newcomers waited for the whole group. With continuous batching, finished
 requests leave immediately and waiting ones take their seats on the very next step.
 
-### Step 4: The cook makes many plates in one trip (`batch_model.py`, Phase 3, using Phase 1 + 2)
+### Step 4: The cook makes many plates in one trip (`paged_model.py`, Phases 3–4, using Phase 1)
 
 Our request is admitted. Its 4 prompt tokens go into this step's batch together with, say, 1
 token each from 10 other requests that are mid-answer: 14 tokens in total.
@@ -121,12 +128,15 @@ So the batch is just all the tokens glued into one list (a **flattened** or "rag
 padding). Everything runs once over the whole list, except attention, which loops over the
 requests. For each request, attention:
 
-1. Writes that request's new **keys** and **values** into *its own* KV cache (Phase 2).
-2. Lets its new tokens look at everything in its cache (its prompt and answer so far).
+1. Writes that request's new **keys** and **values** into the shared pool, at the slots its block
+   table points to (all requests' writes happen together in one operation).
+2. Collects ("gathers") that request's whole history from its blocks into one contiguous copy, and
+   lets its new tokens look at it.
 
-That is where Phase 2 plugs in: each request still has its own private Phase 2 `KVCache`, and
-the Phase 1 attention function is called for it exactly as before. The other requests' caches
-are never touched.
+The Phase 1 attention function is then called exactly as before. No two requests share a block,
+so one request's writes never touch another's history. (In Phase 3, `batch_model.py`, each request
+had its own private Phase 2 `KVCache` instead of a block table; that version is kept as the
+reference the paged version is tested against.)
 
 Logits are computed only for the last token of each request that is ready to pick its next
 token: our request's 4th prompt token, and each mid-answer request's 1 token.
@@ -143,8 +153,7 @@ changes anyone's answer.
 For each new token:
 
 - Is it the model's "end of answer" token, or has the request hit its max tokens? Then it's
-  **finished**: the scheduler releases its memory reservation and its cache is thrown away,
-  freeing room for someone waiting.
+  **finished**: the scheduler returns its blocks to the pool, freeing room for someone waiting.
 - Otherwise the token is appended to the request's text and becomes its 1 input token next step.
 
 The engine returns the new tokens, and the next step begins.
@@ -157,7 +166,7 @@ Chinese) span several tokens, and half a character can't be shown, so text is he
 character is complete.
 
 If the person closes the connection mid-answer, the server notices and **aborts** the request,
-so it stops using a seat and memory.
+so it stops using a seat and memory (its blocks go back to the pool).
 
 ---
 
@@ -167,14 +176,15 @@ so it stops using a seat and memory.
 person ──HTTP──▶ server.py ──▶ AsyncEngine ──(between steps)──▶ LLMEngine
                    ▲               │                               │
                    │          per-request                     every step:
-                   │           queues                          1. scheduler.schedule()  ── who, how many tokens
-                   │               ▲                           2. forward_batch()        ── one pass, all requests
+                   │           queues                          1. scheduler.schedule()  ── who, how many tokens, which blocks
+                   │               ▲                           2. forward_paged()        ── one pass, all requests
                    └── text ◀── new_text ◀── tokens ◀──────     3. sample_next() each    ── own dice per request
                                                                4. finish or continue
-forward_batch, per layer (×24):
-  [all tokens] norm → Q,K,V ─┬─ request A: write cache A, attend over cache A ─┬─ O → MLP [all tokens]
-                             ├─ request B: write cache B, attend over cache B ─┤
-                             └─ request C: ...                                 ┘
+forward_paged, per layer (×24):
+  [all tokens] norm → Q,K,V → write all new K/V into the pool ─┬─ A: gather A's blocks, attend ─┬─ O → MLP
+                                                               ├─ B: gather B's blocks, attend ─┤
+                                                               └─ C: ...                        ┘
+the pool:  block 0 | block 1 | block 2 | block 3 | block 4 | ...     A's table (0, 3)   B's table (4, 1)
 ```
 
 ---
@@ -188,7 +198,7 @@ Every phase ends by measuring, and each measurement exposes the problem the next
 | 1 | Logits match Hugging Face (max difference 1.5e-4; same greedy text). 1 token = 62 ms, 16 tokens = 108 ms. | Generating means rerunning everything for every token (wasteful), and single tokens waste the weight read (memory-bound). |
 | 2 | With a KV cache, each new token costs a flat ~62 ms; up to 14.9× faster whole requests at 512-token prompts. | One person at a time: the machine reads 2 GB of weights to make *one* token. |
 | 3 | Batching 16 requests: 3.7× the output tokens/s of one-at-a-time (16.6 → 61.9); through the server with 16 users 3.5×, but each user's words arrive 3.8× slower. Continuous beats static by 1.2× on mixed lengths. Answers identical to Phase 2. | Worst-case cache reservations leave ~20% of reserved memory empty, limiting how many people fit; and half of each batch-16 step is a per-request attention loop. |
-| 4 (next) | Paged KV cache: memory handed out in small blocks as needed, not reserved up front. | |
+| 4 | Paged KV cache, same 24 chat questions and same memory: requests running per step 4.7 → 8.2, steps needed 776 → 446, memory actually used 50% → 95% of what is held, 1.3–1.5× tokens/s. Half the memory on demand still beat the full memory reserved. Answers identical to Phase 2, including after preemption. | The per-request attention loop is still there, and now each request's history is copied out of the pool every step: exactly what one GPU kernel that reads the blocks directly removes. |
 | 5 (later) | One GPU attention kernel for all requests at once, replacing the per-request loop. | |
 
 ---
@@ -208,12 +218,16 @@ src/minivllm/
   generation.py    Phase 2  generate one answer for one request
   generate.py      Phase 2  command-line demo (`python -m minivllm.generate "..."`)
   benchmark.py     Phase 2  timing helpers
-  batch_model.py   Phase 3  forward_batch: many requests in one pass
-  scheduler.py     Phase 3  who runs each step (pure bookkeeping, no math)
-  engine.py        Phase 3  the step loop: scheduler + forward_batch + sampling
+  batch_model.py   Phase 3  forward_batch: many requests in one pass (now the test reference)
+  scheduler.py     Phase 3+4 who runs each step, which blocks, preemption (pure bookkeeping)
+  engine.py        Phase 3+4 the step loop: scheduler + forward_paged + sampling
   server.py        Phase 3  HTTP server + AsyncEngine (`python -m minivllm.server`)
   loadgen.py       Phase 3  fake users that measure the server (`python -m minivllm.loadgen`)
   serving_bench.py Phase 3  engine-only batching benchmarks
+  block_manager.py Phase 4  hands out block numbers (free list)
+  paged_cache.py   Phase 4  the shared key/value pool: slot arithmetic, write, gather
+  paged_model.py   Phase 4  forward_paged: many requests in one pass over the pool
+  paging_bench.py  Phase 4  reserve vs on-demand, block sizes, gather cost
 tests/             one test file per module; *_parity files compare against a reference
 benchmarks/        scripts that produce benchmarks/results/phase*.{json,md}
 DECISIONS.md       every design choice with alternatives and reasons (D-001 ...)
@@ -234,7 +248,11 @@ already trusted:
    budget, chunked or not, static or continuous) must give exactly the same tokens as Phase 2
    generating it alone. Batching is allowed to change *speed*, never *answers*.
 
-Because of the chain, a Phase 3 answer matching Phase 2 means it also matches Hugging Face.
+4. **Phase 4 vs Phases 3 and 2**: the paged forward pass gives the same logits as Phase 3's
+   (with deliberately scattered block tables), and the engine on the paged pool, even when
+   requests are preempted and recomputed, gives exactly the same tokens as Phase 2.
+
+Because of the chain, a Phase 4 answer matching Phase 2 means it also matches Hugging Face.
 
 One honest caveat, true for real engines too: when tokens are batched, the computer adds up the
 same numbers in a slightly different order, and computer arithmetic gives last-digit differences

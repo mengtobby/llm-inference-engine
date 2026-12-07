@@ -10,6 +10,12 @@ Files: [batch_model.py](../../src/minivllm/batch_model.py),
 [scheduler.py](../../src/minivllm/scheduler.py), [engine.py](../../src/minivllm/engine.py).
 Decisions: D-019 to D-022 (delegated, pending your review).
 
+> **Phase 4 note.** This chapter describes Phase 3 as it was built: each running request had its
+> own contiguous Phase 2 `KVCache`, sized for its worst case. Phase 4 (Chapter 8) replaced that
+> with one shared pool of blocks, changed the scheduler's memory rule and made the engine call
+> `forward_paged` instead of `forward_batch`. Everything else here (the flattened batch, the
+> known/computed rule, chunked prefill, FCFS, the engine loop) is unchanged and still true.
+
 ---
 
 ## 6.1 The idea: share the trip to the warehouse
@@ -192,7 +198,8 @@ recomputing or swapping it back later), which is a whole subsystem of its own.
 
 The price is **waste**: memory is held for tokens not written yet, and for tokens never written if
 the answer stops early. Fewer requests fit than memory could hold. Phase 3 *measures* this (6.7).
-Phase 4's paged cache allocates small blocks on demand instead (and then does need preemption).
+Phase 4's paged cache allocates small blocks on demand instead (and then does need preemption;
+Chapter 8).
 
 ### A traced example (work it through)
 
@@ -347,7 +354,8 @@ included.
    requests, empty seats are pure waste: the gap should widen (prediction, not yet measured).
 3. **~20% of reserved memory is empty at any moment** (used/reserved ≈ 0.81), even though no
    answer stops early here. It's space reserved for tokens not written *yet*. Real answers that stop
-   early waste more. This is Phase 4's "before" number.
+   early waste more. This is Phase 4's "before" number. (On real chat answers with early stops,
+   Phase 4 measured 45% of reserved memory empty: Chapter 8.10.)
 
 ---
 

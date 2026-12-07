@@ -1,4 +1,4 @@
-# Chapter 8: Rebuild it yourself
+# Chapter 9: Rebuild it yourself
 
 If you can rebuild something from an empty folder, you understand it. This chapter is the build
 order, with the test that proves each step before moving on, and the traps this project actually
@@ -159,6 +159,55 @@ timestamps; TTFT/TPOT/ITL/E2E with interpolated percentiles; error records (incl
 events). Benchmarks: batch sizes, policies, server at concurrency 1/4/16, step breakdown. Warm up
 first.
 
+## Step 15: Block allocator and paged pool (block_manager.py, paged_cache.py)
+
+`blocks_needed` (ceiling division); `BlockAllocator` with a deque free list, all-or-nothing
+`allocate`, `free` that validates the whole list before changing anything. `PagedKVCache` with
+buffers `[layers, num_blocks, block_size, kv_heads, head_dim]`, `slots(table, start, end)` using
+`table[p // B] * B + p % B`, `write` (`index_copy_` on the flat view) and `gather`
+(`index_select`).
+
+**Tests**: hand-worked slot numbers (block size 4, table (5, 2, 7) → 20, 21, 22, 23, 8, …);
+write-then-gather round trip; a rejected write leaves the pool unchanged; allocator accounting
+(`used + free = total`) after random operations; double free rejected.
+
+## Step 16: Paged forward pass (paged_model.py)
+
+Copy `forward_batch`; replace per-request caches with one pool and `PagedChunk(token_ids, start,
+block_table, needs_logits)`. Compute slot indices once per call; per layer, one write for all new
+rows, then per request gather its history and call `gqa_attention`. Validate everything (including
+"no block in two chunks") before any write, then use unchecked writes and gathers in the loop.
+
+**Test**: the same multi-step mixed batch through `forward_batch` and `forward_paged` with
+**shuffled** block tables (an identity table hides indexing bugs): logits within 1e-5, stored K/V
+equal to the contiguous caches.
+
+## Step 17: Scheduler with blocks on demand and preemption (scheduler.py)
+
+Add `block_size` and `allocation` (`on_demand` | `reserve`) to the config (pool must be a multiple
+of the block size). The scheduler owns the allocator and each request's table. Grow tables just
+before scheduling tokens; when allocation fails, preempt the most recently admitted running
+request (free blocks, `computed = 0`, front of the queue), repeatedly, until it fits or the
+request preempts itself; admit nobody in a step that preempted; reject requests that could never
+fit alone.
+
+**Tests**: Phase 3's tests with `block_size=1, allocation="reserve"` (reproduces Phase 3
+exactly); one-block-at-a-time growth; a hand-traced preemption; a test where *another request is
+already waiting* when the preemption happens (otherwise "requeue first" and "no admission after
+preempting" are untested, a gap the review found); random simulations asserting block accounting
+at every step and that every request finishes.
+
+## Step 18: Engine on the pool, and the Phase 4 benchmark (engine.py, paging_bench.py)
+
+The engine allocates one pool at start, builds `PagedChunk`s from the scheduler's chunks and
+tables, and calls `forward_paged`. Stats gain allocated tokens, preemptions and recomputed tokens.
+
+**Tests**: engine = Phase 2 `generate` for every request under several settings including a pool
+small enough to force preemption (greedy, and a seeded-sampling test), asserting
+`num_preemptions > 0`; real model: the five prompts in a
+tight pool. **Benchmark**: a chat workload with natural stops, reserve vs on demand in the same
+pool, a block-size sweep, and the gather cost (Chapter 8).
+
 ---
 
 ## The traps this project actually hit
@@ -176,4 +225,7 @@ first.
 | Stop token text shown | Real answers ended with `<|im_end|>` | Hide its text, keep its ID | Run the real thing end to end |
 | Non-streaming disconnects | Abandoned requests kept seats and memory | Poll `is_disconnected` | Every resource needs a release path |
 | SSE error events counted as success | Failed requests inflated throughput | Treat `{"error": …}` events as errors | Measurement code needs tests too |
+| Pool-size rule broke other tests | A task changing the config rule couldn't fix the engine tests it broke | Build the scheduler and engine as one task | Split work along what tests depend on, not just files |
+| Validation inside the hot loop | `write`/`gather` re-checked (with a sort) for every layer of every request | Validate once per pass, unchecked calls inside | Checks belong at boundaries; measure before trusting a timing |
+| Preemption rules passed with code broken | Deleting "no admission after preempting", or requeueing the victim at the back, kept tests green | A test with another request already waiting | Mutation-check each rule you claim |
 | `--basetemp` in pipeline gates | Test temp folders undeletable by the verifier | Use pytest's default temp | (Tooling) sandbox permissions differ per account |

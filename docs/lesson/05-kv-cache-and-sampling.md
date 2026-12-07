@@ -75,7 +75,8 @@ users fit.** That is the theme of Phases 4 and 6.
 - **B. Preallocate** `max_len` slots and write each new token into the next slot. No copying. The
   weakness: space is reserved for the *maximum* length even if the answer ends early. That waste is
   exactly what Phase 4 (paged cache) fixes, so we **measure reserved vs used bytes** now as Phase 4's
-  "before". Chosen.
+  "before". Chosen. (Phase 2's `generate` still uses this contiguous cache; the serving engine
+  switched to the paged pool in Phase 4, Chapter 8.)
 
 ### How many slots? `cache_slots_needed`
 

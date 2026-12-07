@@ -1,30 +1,32 @@
-# Chapter 9: Interview preparation
+# Chapter 10: Interview preparation
 
-Everything here is drawn from Chapters 1–8. Practise the pitches out loud, memorise the cheat
+Everything here is drawn from Chapters 1–9. Phase 4 material is marked *Phase 4* so you can
+find it if you studied the earlier version. Practise the pitches out loud, memorise the cheat
 sheet, and answer each question yourself before reading the answer.
 
 ---
 
-## 9.1 Being honest about how it was built
+## 10.1 Being honest about how it was built
 
 The README says all code is AI-written. Interviewers will find that, so say it first, plainly,
 and steer to what you own:
 
 > "I built it AI-native on purpose: an AI wrote the code, and I owned the engineering. Every design
 > decision was written up with alternatives and trade-offs. For Phases 1 and 2 I approved each one
-> before anything was built. For Phase 3 I delegated the decisions and reviewed them afterwards.
-> There are 25 decision records in the repo. I can walk you through any line, and I can
+> before anything was built. For Phases 3 and 4 I delegated the decisions and reviewed them
+> afterwards. There are 33 decision records in the repo. I can walk you through any line, and I can
 > tell you why each choice was made and what it cost."
 
 Then *prove* it by explaining things in depth (that's what this course is for). What you must be
 able to do without notes: draw the architecture, derive the KV-cache size and the
 memory-bound argument, trace the scheduler, explain the tolerance story, and read every
-benchmark number. Phase 3's decisions were delegated to the AI; once you've reviewed D-019..D-025,
-you can say you reviewed and accepted (or changed) them.
+benchmark number, trace a preemption. Phases 3 and 4's decisions were delegated to the AI; once
+you've reviewed D-019..D-033, you can say you reviewed and accepted (or changed) them. Until then,
+say "delegated, and I'm reviewing them".
 
 ---
 
-## 9.2 Pitches
+## 10.2 Pitches
 
 ### 30 seconds
 
@@ -32,8 +34,9 @@ you can say you reviewed and accepted (or changed) them.
 > matches Hugging Face (same top token everywhere, identical generated text), then a KV cache and sampling, then continuous batching with an
 > OpenAI-compatible streaming server and a load generator. Each step is measured. The cache made
 > decoding a flat 62 ms per token instead of growing with length, up to 15× faster requests.
-> Batching gave 3.7× more throughput, with answers proven identical to the unbatched path. Next
-> is a paged KV cache and a Triton attention kernel."
+> Batching gave 3.7× more throughput, and a paged KV cache with preemption raised cache
+> utilisation from 50% to 95%, nearly doubling how many requests run at once, with answers proven
+> identical at every step. Next is a Triton paged-attention kernel."
 
 ### 2 minutes (add the why)
 
@@ -48,19 +51,24 @@ you can say you reviewed and accepted (or changed) them.
 4. **Phase 3**: flattened batch (row-wise ops once, attention per request), an iteration-level
    scheduler with chunked prefill and worst-case reservations, a synchronous engine, an async
    bridge to a FastAPI SSE server. 3.7× throughput; continuous 1.2× static on a CPU.
-5. **What the numbers exposed**: 20% of reserved cache memory is empty, and half of a batch-16 step
-   is the per-request attention loop. That's exactly why the next phases are paged KV and a single
-   batched attention kernel.
+5. **Phase 4** *(Phase 4)*: the numbers showed reserved cache memory sitting empty, so the cache
+   became a pool of 16-token blocks taken on demand via per-request block tables, with
+   preemption by recomputation when the pool runs out (youngest first, which guarantees progress).
+   On real chat answers in the same memory: 50% → 95% utilisation, 4.7 → 8.2 requests per step,
+   43% fewer steps, 1.3–1.5× throughput; half the memory paged beat the full memory reserved.
+6. **What's left**: half of a batch step is still the per-request attention loop, plus the paged
+   gather copy (~6%). That's exactly what one batched paged-attention kernel (Phase 5) removes.
 
 ### 10 minutes
 
 Use the one-page summary in [the course README](README.md) as the outline: premise → Phase 1
 (with the tolerance story) → Phase 2 (with the cache maths) → Phase 3 (draw the flattened batch,
-trace the scheduler, show the server diagram) → measurements → limitations → roadmap.
+trace the scheduler, show the server diagram) → Phase 4 (the waste numbers, a block table and the
+slot formula, a preemption trace, the liveness argument) → measurements → limitations → roadmap.
 
 ---
 
-## 9.3 Numbers to know cold
+## 10.3 Numbers to know cold
 
 | Fact | Value |
 |---|---|
@@ -78,11 +86,17 @@ trace the scheduler, show the server diagram) → measurements → limitations �
 | Continuous vs static | 41.3 vs 34.1 tokens/s (1.2×); mean latency 6.3 vs 7.6 s (−17%) |
 | Cache waste | used/reserved ≈ 0.81 even with no early stops |
 | Step breakdown, batch 16 | 253 ms step = 129 ms shared + 124 ms per-request attention (49%) |
-| Tests | 173 fast (CI) + 28 real-model; 95% coverage |
+| *Phase 4* workload | 24 chat questions, max_tokens 256, natural stops; answers 8–256 tokens (13 stopped early, 11 hit the cap) |
+| *Phase 4* same 2,048 slots | reserve vs on demand: held memory used 50% → 95%; requests per step 4.7 → 8.2; steps 776 → 446; 1.3–1.5× tokens/s; 8 preemptions, 1,441 recomputed tokens |
+| *Phase 4* half memory | 1,024 slots on demand: 680 steps (vs 776 reserved at 2,048), 1.16–1.17× tokens/s, 27 preemptions |
+| *Phase 4* block size | 1 / 16 / 256 → used 100% / 95% / 54% of held memory; 437 / 446 / 600 steps |
+| *Phase 4* gather copy | +6% on a batch-16 decode step with 256-token histories (paired timing) |
+| Block | 16 tokens × 24,576 B = 393 KB fp32; default pool 1,024 blocks ≈ 403 MB |
+| Tests | 212 fast (CI) + 29 real-model = 241; 96% coverage |
 
 ---
 
-## 9.4 Whiteboard exercises (do these with a pen)
+## 10.4 Whiteboard exercises (do these with a pen)
 
 1. **KV cache size** for a model: `2 × layers × kv_heads × head_dim × bytes`. Qwen 0.5B bf16 → 12 KB.
    Then: how many 4k-token users fit in 20 GB of cache? 20 GB ÷ (4,096 × 12 KB) ≈ 400 users.
@@ -95,10 +109,17 @@ trace the scheduler, show the server diagram) → measurements → limitations �
 6. **Sampling**: apply temperature, top-k, top-p to 4 logits by hand (Chapter 5).
 7. **Little's law**: given concurrency and E2E latency, predict throughput.
 8. **Draw** the flattened batch and the AsyncEngine diagram.
+9. *Phase 4* **Slot formula**: block size 4, table (9, 1, 6): slots of positions 0, 5, 10?
+   (36, 5, 26.)
+10. *Phase 4* **Capacity**: pool 2,048 slots, block 16, requests with 37-token prompts and
+    max_tokens 256. Reserved: worst case 292 slots = 19 blocks → 6 fit. On demand, if a request
+    averages 37 + 80 tokens while running: ~8 blocks each → ~16 fit (the measured 8.2 includes the
+    tail of the run).
+11. *Phase 4* **Trace a preemption** (Chapter 8.7), then redo it with one more block.
 
 ---
 
-## 9.5 Question bank
+## 10.5 Question bank
 
 ### Fundamentals
 
@@ -190,7 +211,8 @@ causal attention means past tokens' K/V never change.
 **Size?** 2 × layers × KV heads × head dim × bytes per token: 12 KB bf16 here.
 
 **Why preallocate, and what does it cost?** Concatenation copies the whole cache every step
-(quadratic). Preallocation reserves worst-case space that may go unused. Paging fixes it.
+(quadratic). Preallocation reserves worst-case space that may go unused. Paging (Phase 4) fixes
+it: one preallocated pool, but handed out in blocks as tokens are actually written.
 
 **Why did the whole request get 14.9× but per token 27×?** Prefill is identical in both modes
 (Amdahl's law).
@@ -230,12 +252,13 @@ falls out of the rule.
 token budget. Smaller budget → shorter decode stalls (better ITL) but slower prompts (worse TTFT).
 My 1.4 s ITL p99 at 16 users shows a large-budget stall.
 
-**Why reserve worst-case memory?** No running request can run out, so no preemption is needed.
-Cost: ~20% reserved-but-empty even without early stops; fewer users fit.
+**Why did Phase 3 reserve worst-case memory?** No running request can run out, so no preemption
+is needed. Cost: ~20% reserved-but-empty even without early stops, half on real chat answers
+(Phase 4's measurement); fewer users fit. Phase 4 replaced it with on-demand blocks.
 
-**What is preemption, and when would you need it?** Pausing a running request to free memory, then
-recomputing or swapping its cache back. Needed once memory is allocated on demand (paging) and
-runs out.
+**What is preemption, and when would you need it?** Taking memory back from a running request,
+then recomputing or swapping its cache back later. Needed once memory is allocated on demand
+(paging) and runs out. Phase 4 does it by recomputation (details below).
 
 **Why is continuous only 1.2× static here?** CPU steps get cheaper with fewer requests, partly
 refunding static's empty seats. On a GPU step cost is nearly flat in batch size, so the gap should
@@ -245,8 +268,101 @@ grow.
 budget to meet a latency SLO (e.g. p99 TPOT < 100 ms) at maximum throughput.
 
 **Your batch-16 step is 253 ms but a 16-token forward is 129 ms. Why?** 384 small per-request
-attention calls per step (24 layers × 16), with Python and validation overhead. Fix: one batched
-attention kernel over a paged pool (Phases 4–5); on GPU also CUDA graphs to cut launch overhead.
+attention calls per step (24 layers × 16), with Python and validation overhead. Paging (Phase 4)
+didn't change that loop; the fix is one batched attention kernel over the paged pool (Phase 5);
+on GPU also CUDA graphs to cut launch overhead.
+
+### Paged KV cache *(Phase 4)*
+
+**What problem does paging solve?** Contiguous per-request caches must be sized for the worst
+case: memory reserved for tokens not yet written, for tokens never written (early stops), and
+(in a fixed pool) external fragmentation. Measured: half of held memory empty on real chat
+answers. Admission is limited by reserved memory, so fewer requests share each pass.
+
+**Explain the paged KV cache in one breath.** One preallocated pool of fixed-size blocks (16
+tokens each, all layers, K and V); each request has a block table listing its blocks; it takes a
+new block only when it crosses into one; any free block serves any request.
+
+**How do you find a token's K/V?** `slot = table[p // B] * B + p % B`. Then index the pool,
+viewed as a flat list of slots per layer.
+
+**Where's the remaining waste?** Internal fragmentation: at most B − 1 empty slots in each
+request's last block (measured ~7.5 per request at B = 16).
+
+**How did you choose the block size?** 16, vLLM's default. Smaller wastes less but means longer
+tables and more scattered reads; larger wastes more: at 256 the utilisation fell to 54%, about as bad as
+worst-case reservation. The sweep showed 1–16 nearly equal in steps (437–446).
+
+**What does the allocator look like?** A deque free list: allocate pops from the left,
+all-or-nothing; free validates the whole list, then appends. O(1). No search for contiguous
+space because paging makes position irrelevant.
+
+**Why all-or-nothing allocation?** A partial allocation would hold memory while the request
+still can't run. **Why validate before freeing?** A double free would later hand one block to two
+requests: silent K/V corruption, the worst kind of bug.
+
+**How does attention read a paged history?** On this CPU: gather the request's slots into a
+contiguous copy (`index_select`), then the unchanged Phase 1 attention. A GPU PagedAttention
+kernel instead follows the table inside the kernel and reads blocks in place.
+
+**What does the gather cost?** Measured with paired timing: ~6% of a batch-16 decode step at
+256-token histories (~100 MB copied per step). Bandwidth explains ~2%; the rest is per-call
+overhead (384 gathers per step, 768 `index_select` calls), an inference. It grows with history and batch, which is why
+Phase 5 removes it.
+
+**What happens when the pool runs out?** Preempt the most recently admitted running request:
+free its blocks, set its computed count to 0, put it at the front of the waiting queue. It keeps
+its generated tokens; when re-admitted it recomputes its cache in one (chunked) prefill and
+continues.
+
+**Why recompute instead of swap?** Swap needs a second memory tier (GPU → CPU RAM) and copy
+bandwidth; here the cache already is in CPU RAM. Recompute needs no new machinery (the scheduler's
+known/computed rule handles it) and prefill is the efficient kind of work. vLLM's V1 engine also
+recomputes by default.
+
+**How does recompute fall out of your scheduler?** Requests are described by known (prompt +
+generated) and computed (cached) tokens, and get `min(known − computed, budget)` each step.
+Preemption only sets computed = 0; the same rule then schedules a prefill over everything and the
+last chunk samples.
+
+**Does preemption change answers?** No. Each request keeps its own seeded generator, which is
+untouched, and the recomputed cache holds the same tokens at the same positions (equal up to
+floating-point rounding, since a batched prefill sums in a different order). Tests
+check that engine output under forced preemption equals Phase 2 exactly, greedy and seeded, and
+on the real model; the benchmark's 27-preemption run produced identical answers.
+
+**Why preempt the youngest?** It usually has the least computed work (cheapest to redo), and it keeps
+FCFS: older requests are never disturbed by newer ones.
+
+**Can it deadlock or livelock?** No. The oldest running request is served first and only preempts
+younger ones; at worst it runs alone, and every request is checked at submission to fit the pool
+alone. So the oldest always finishes; induct. Thrashing (lots of recomputation) is possible in a
+far-too-small pool, but progress continues; the benchmark counts recomputed tokens.
+
+**Why no admission in a step that preempted?** The victim, now at the queue's front, would be
+re-admitted into memory the running requests are about to need, then preempted again: churn.
+
+**Why did throughput rise less than the step count fell?** 43% fewer steps (1.74× more requests
+per step), but on a CPU a bigger step costs more, and recomputation added about a third more
+tokens processed (1,441 on top of ~4,560), all as prefill.
+Throughput rose 1.3–1.5×. On a GPU, step cost is nearly flat in batch size, so the gain should be
+closer to the step ratio.
+
+**How did you test the paged path?** Against Phase 3's contiguous forward with **shuffled** block
+tables (adjacent tables would hide a bug that ignores the table); engine vs Phase 2 under pools
+that force preemption; random scheduler simulations checking block accounting every step. And a
+review found two rules ("requeue first", "no admission after preempting") that tests didn't pin:
+breaking either (deleting the admission check, or requeueing at the back) kept everything green, so a test with another request already waiting was added.
+
+**Your timings vary 2× between runs. How can you claim anything?** I rest conclusions on
+deterministic counts (steps, requests per step, waste, preemptions: identical in all runs),
+compare configurations only within one run (ratios were 1.29–1.46×), and time small differences
+(the gather) in alternating pairs so drift cancels.
+
+**What would you add next to the memory system?** Prefix caching (share blocks of identical
+prompt prefixes via reference counts and block hashing: Phase 6), a free-block watermark, smarter
+victim choice (e.g. by priority), and on GPU swapping as an alternative to recompute for long
+histories.
 
 ### Serving
 
@@ -312,28 +428,31 @@ Poisson-arrival run for the server too.
 
 | vLLM feature | What it does | This project |
 |---|---|---|
-| PagedAttention | KV cache in fixed-size blocks allocated on demand, with a block table per request; near-zero waste | Phase 4 |
+| PagedAttention | KV cache in fixed-size blocks allocated on demand, with a block table per request; near-zero waste | Phase 4 done (block pool + tables; attention via a gather copy, not a kernel) |
 | Fused attention kernels | One kernel handles all requests' attention (FlashAttention-style tiling, online softmax) | Phase 5 (Triton) |
 | Prefix caching | Reuse KV blocks of shared prompt prefixes (system prompts) | Phase 6 |
-| Preemption | Recompute or swap requests out when memory runs out | Needed after Phase 4 |
+| Preemption | Recompute or swap requests out when memory runs out | Phase 4: recompute, youngest first |
+| In-place paged attention kernel | Reads K/V blocks where they live; no gather copy | Phase 5 (Triton) |
 | CUDA graphs | Record a decode step once, replay it, removing per-kernel launch overhead | Future (GPU) |
 | Quantization, tensor parallelism, speculative decoding | Smaller weights; multi-GPU; draft-and-verify to emit several tokens per step | Out of scope |
 
 ---
 
-## 9.6 Limitations to state before they're asked
+## 10.6 Limitations to state before they're asked
 
 - CPU fp32 only so far; no GPU numbers; no bf16.
-- Worst-case reservation wastes ~20% of reserved cache memory (more with early stops).
+- Paged attention gathers each history into a copy every step (~6% of a batch-16 step here).
 - Per-request attention loop costs half of a batch-16 step.
-- FCFS only; no priorities, no preemption.
+- FCFS only; no priorities; preemption is recompute-only, youngest first, no watermark.
 - Shared prompt prefixes recomputed per request.
 - No chat endpoint (send ChatML text to `/v1/completions`), no auth or rate limiting.
-- Benchmarks are single laptop runs (±15%), with the load generator on the same CPU as the server.
+- Benchmarks are laptop runs: wall-clock speed varies up to 2× between runs, so conclusions use
+  deterministic counts and within-run ratios; the load generator shares the CPU with the server.
 
-## 9.7 Questions to ask the interviewer
+## 10.7 Questions to ask the interviewer
 
 - "How do you trade TTFT against throughput in your serving stack? Do you use chunked prefill?"
 - "Where is your inference bottleneck today: memory bandwidth, KV capacity, or scheduling
   overhead?"
+- "How often do you preempt in production, and do you recompute or swap?"
 - "How do you validate numerical correctness when you change kernels or precision?"

@@ -20,6 +20,12 @@ Alphabetical. The chapter where each term is explained in depth is in brackets.
 - **bf16 / fp16 / fp32**: 16-bit (8 significant bits), 16-bit (11), 32-bit (24) floating-point
   formats. [1]
 - **Bias**: a learned vector added after a matrix multiply. Qwen2 has them on Q/K/V only. [2]
+- **Block**: room for `block_size` (16) consecutive token positions of one request, in every
+  layer, keys and values: 16 × 24,576 B = 393 KB in fp32. The unit of cache allocation. [8]
+- **Block size**: tokens per block. Smaller wastes less (≤ block_size − 1 slots per request) but
+  means longer tables; 16 is vLLM's default. [8]
+- **Block table**: a request's list of block ids; entry i holds positions 16i … 16i+15. Like an
+  operating system's page table. [8]
 - **BPE**: byte-pair encoding, the tokenizer algorithm (merge frequent byte pairs). [1]
 - **Budget (token budget)**: `max_num_batched_tokens`, the most tokens in one step (512). [6]
 - **Catastrophic cancellation**: subtracting nearly equal large numbers leaves their rounding error
@@ -47,8 +53,14 @@ Alphabetical. The chapter where each term is explained in depth is in brackets.
 - **Finish reason**: `stop` (stop token), `length` (max tokens), `abort`. [6]
 - **Flattened (ragged) batch**: all requests' new tokens concatenated into one list, no padding. [6]
 - **FLOP**: one floating-point operation; a matmul does ~2 per weight per token. [1]
-- **Forward pass**: one run of the model, tokens in, logits out. [2]
 - **Forward hook**: a callback PyTorch runs after a module; used to capture HF's layer outputs. [3]
+- **Forward pass**: one run of the model, tokens in, logits out. [2]
+- **Fragmentation (internal / external)**: internal = unused slots inside an allocated block
+  (at most one partial block per request with paging); external = free memory split into gaps too
+  small to use, which paging eliminates. [8]
+- **Free list**: the allocator's queue of unused block ids; any free block can serve any request. [8]
+- **Gather**: copying scattered rows (a request's history slots) into one contiguous tensor with
+  `index_select`. Our CPU stand-in for a paged-attention kernel. [8]
 - **GIL**: CPython's lock letting one thread run Python at a time; released inside PyTorch ops. [7]
 - **GQA (grouped-query attention)**: several query heads share one key/value head (7:1 here). [2]
 - **Greedy decoding**: always choosing the highest-scoring token (temperature 0). [1]
@@ -60,26 +72,39 @@ Alphabetical. The chapter where each term is explained in depth is in brackets.
 - **ITL (inter-token latency)**: each gap between consecutive streamed tokens. [7]
 - **KV cache**: stored keys and values of past tokens, per layer, per request. [5]
 - **Little's law**: L = λW; in-flight requests = arrival rate × time in system. [7]
+- **Liveness**: the guarantee that every request eventually finishes (no deadlock, no livelock).
+  Ours follows from age-ordered preemption plus "any single request fits the pool". [8]
 - **Logits**: raw scores, one per vocabulary token. [1]
 - **Massive activations**: a few huge (~1,700) hidden values in trained LLMs. [3]
 - **Matrix multiply (matmul)**: the core operation; `[T, n] @ [n, m]` costs 2·T·n·m FLOPs. [1]
-- **max_num_seqs / max_cache_tokens**: scheduler limits on running requests (16) and reserved KV
-  slots (16,384). [6]
+- **max_num_seqs / max_cache_tokens**: scheduler limits on running requests (16) and total KV
+  slots in the pool (16,384 = 1,024 blocks of 16). [6, 8]
 - **Memory-mapping (mmap)**: the OS maps a file into memory, reading pages on demand. [1]
 - **MLP (SwiGLU)**: the per-token feed-forward block `down(silu(gate(x)) * up(x))`. [2]
 - **Mutation testing**: breaking code on purpose to check that tests fail. [3]
 - **Oracle**: a trusted reference implementation (Hugging Face) used in tests. [3]
 - **Orca**: the 2022 paper introducing iteration-level scheduling. [6]
-- **PagedAttention / paged KV cache**: vLLM's block-based on-demand cache. Phase 4. [6, 9]
+- **Over-reservation**: memory held for tokens that will never be written (the answer stopped
+  early). Phase 3's main waste. [6, 8]
+- **PagedAttention / paged KV cache**: vLLM's block-based cache: a shared pool of fixed-size
+  blocks, taken on demand and located through a per-request block table. Built in Phase 4. [8]
+- **Paging**: the operating-system technique of splitting memory into fixed-size pages mapped
+  through a page table; the paged KV cache applies it to attention memory. [8]
 - **Percentile (p50/p90/p99)**: the value below which that share of observations fall. [7]
+- **Pool (`PagedKVCache`)**: the engine's one preallocated K/V store,
+  `[layers, num_blocks, block_size, kv_heads, head_dim]`. [8]
 - **Positions**: each token's index in its sequence; an explicit input here. [2]
 - **Pre-norm**: normalising a block's input rather than its output. [2]
-- **Preemption**: pausing a running request to free memory. Not needed with worst-case
-  reservation. [6]
+- **Preemption**: taking memory back from a running request when the pool runs out. Ours
+  preempts the most recently admitted request and later recomputes its cache. [6, 8]
 - **Prefill**: processing a prompt in one pass; compute-bound; sets TTFT. [5]
 - **Prefill–decode interference**: decode tokens stalled behind a large prefill step. [7]
 - **Profiler**: a tool recording operations and allocations; found the hidden K/V copy. [3]
 - **Pydantic**: data validation library FastAPI uses for request bodies. [7]
+- **Recomputation**: redoing a preempted request's cache as a prefill over its prompt plus
+  generated tokens; counted as `recomputed_tokens`. [8]
+- **Reserve vs on demand**: Phase 3's admission rule (worst case must fit) vs Phase 4's (take
+  blocks as tokens are written). Both available via `allocation`. [8]
 - **Residual connection**: adding a block's output to its input (`x + f(x)`). [2]
 - **Ridge point (balance point)**: compute ÷ bandwidth; the intensity where memory-bound turns
   compute-bound (~6.5 here). [4]
@@ -90,14 +115,19 @@ Alphabetical. The chapter where each term is explained in depth is in brackets.
 - **Sampling**: drawing the next token at random from (filtered) probabilities. [5]
 - **Scheduler**: decides which tokens of which requests run each step. [6]
 - **Seed / generator**: a per-request random stream; same seed → same output. [5]
+- **Slot**: one token's place in the pool: `table[p // block_size] * block_size + p % block_size`. [8]
 - **Softmax**: exp then normalise; turns scores into probabilities. [1]
 - **Split-half vs interleaved**: RoPE pairing conventions; Qwen uses split-half. [2]
 - **SSE (Server-Sent Events)**: a streaming HTTP format of `data: ...` lines. [7]
 - **Starvation**: a request waiting forever because others keep skipping ahead. [6]
 - **Static batching**: run a fixed group until all finish. [6]
 - **Step**: one scheduling decision + one forward pass + sampling. [6]
+- **Swapping**: the other preemption style: copy a victim's blocks to slower memory and back.
+  Not used here (the cache already lives in CPU RAM). [8]
 - **Temperature / top-k / top-p**: sampling dials, applied in that order. [5]
 - **Tensor / shape / dtype**: an n-dimensional array, its sizes, its number format. [1]
+- **Thrashing**: repeated preempt-and-recompute cycles when memory is far too small; progress
+  continues but slowly. [8]
 - **Throughput**: output tokens per second across all users. [7]
 - **Tied embeddings**: the embedding table reused as the output head. [2]
 - **Token / tokenizer / vocabulary**: word pieces, the converter, the set of 151,936 pieces. [1]
@@ -105,5 +135,5 @@ Alphabetical. The chapter where each term is explained in depth is in brackets.
 - **TTFT**: time to first token. [5, 7]
 - **ULP**: unit in the last place, the gap to the next representable number. [1, 3]
 - **uv / lockfile**: Python package manager pinning exact dependency versions. [1]
-- **vLLM**: the open-source LLM serving engine this project imitates. [9]
+- **vLLM**: the open-source LLM serving engine this project imitates. [10]
 - **Warm-up**: a discarded first run so one-time costs don't distort timings. [4]
