@@ -110,7 +110,13 @@ def test_async_abort_and_recovery(model):
 def test_main_invalid_arguments():
     from minivllm.server import main
 
-    for args in (["--port", "0"], ["--threads", "0"], ["--policy", "invalid"]):
+    for args in (
+        ["--port", "0"],
+        ["--threads", "0"],
+        ["--policy", "invalid"],
+        ["--block-size", "0"],
+        ["--allocation", "invalid"],
+    ):
         with pytest.raises(SystemExit) as exc:
             main(args)
         assert exc.value.code == 2

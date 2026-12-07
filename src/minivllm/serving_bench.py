@@ -4,6 +4,7 @@ import statistics
 import time
 from collections.abc import Sequence
 
+from minivllm.block_manager import blocks_needed
 from minivllm.config import ModelConfig
 from minivllm.engine import LLMEngine, drain
 from minivllm.loadgen import ORDINARY_VOCAB_SIZE, make_prompts, percentile
@@ -29,9 +30,9 @@ def _engine(
     policy: str,
 ) -> LLMEngine:
     """An engine whose cache limit fits every request at once, so only `batch` limits it."""
-    limits = SchedulerConfig(
-        batch, max(batch, TOKEN_BUDGET), num_requests * (prompt_len + longest - 1), policy
-    )
+    block_size = SchedulerConfig().block_size
+    slots = num_requests * blocks_needed(prompt_len + longest - 1, block_size) * block_size
+    limits = SchedulerConfig(batch, max(batch, TOKEN_BUDGET), slots, policy)
     return LLMEngine(weights, config, limits)
 
 

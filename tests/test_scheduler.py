@@ -4,7 +4,7 @@ from minivllm.scheduler import ScheduledChunk, Scheduler, SchedulerConfig
 
 
 def test_chunking_and_decode():
-    s = Scheduler(SchedulerConfig(2, 3, 20))
+    s = Scheduler(SchedulerConfig(2, 3, 20, block_size=1, allocation="reserve"))
     s.add("a", 5, 3)
     assert s.schedule() == (ScheduledChunk("a", 0, 3, False),)
     assert s.schedule() == (ScheduledChunk("a", 3, 2, True),)
@@ -17,7 +17,7 @@ def test_chunking_and_decode():
 
 
 def test_running_first_and_sequence_limit():
-    s = Scheduler(SchedulerConfig(2, 3, 30))
+    s = Scheduler(SchedulerConfig(2, 3, 30, block_size=1, allocation="reserve"))
     s.add("a", 1, 3)
     assert s.schedule()[0].samples
     s.append_token("a")
@@ -30,7 +30,7 @@ def test_running_first_and_sequence_limit():
 
 
 def test_fcfs_memory_and_finish_waiting():
-    s = Scheduler(SchedulerConfig(3, 3, 6))
+    s = Scheduler(SchedulerConfig(3, 3, 6, block_size=1, allocation="reserve"))
     s.add("a", 3, 1)
     s.add("b", 4, 1)
     s.add("c", 1, 1)
@@ -47,7 +47,7 @@ def test_fcfs_memory_and_finish_waiting():
 
 
 def test_static_batch_waits_and_admits_without_budget():
-    s = Scheduler(SchedulerConfig(3, 3, 20, "static"))
+    s = Scheduler(SchedulerConfig(3, 3, 20, "static", 1, "reserve"))
     s.add("a", 4, 1)
     s.add("b", 1, 1)
     assert s.schedule() == (ScheduledChunk("a", 0, 3, False),)
@@ -78,7 +78,7 @@ def test_config_validation(kwargs):
 
 
 def test_invalid_requests_and_append():
-    s = Scheduler(SchedulerConfig(1, 1, 3))
+    s = Scheduler(SchedulerConfig(1, 1, 3, block_size=1, allocation="reserve"))
     for prompt, output in [(0, 1), (1, 0), (4, 1), (True, 1), (1, 1.5)]:
         with pytest.raises(ValueError):
             s.add("bad", prompt, output)
@@ -96,7 +96,7 @@ def test_invalid_requests_and_append():
 
 @pytest.mark.parametrize("policy", ["continuous", "static"])
 def test_simulation(policy):
-    s = Scheduler(SchedulerConfig(3, 4, 12, policy))
+    s = Scheduler(SchedulerConfig(3, 4, 12, policy, 1, "reserve"))
     lengths = [(3, 3), (5, 2), (1, 4), (2, 1), (4, 2)]
     outputs = {str(i): 0 for i in range(len(lengths))}
     for i, (prompt, output) in enumerate(lengths):
@@ -119,3 +119,108 @@ def test_simulation(policy):
     assert not s.has_work()
     assert list(outputs.values()) == [output for _, output in lengths]
     assert s.reserved_tokens == 0
+
+
+def test_preemption_and_recomputation():
+    s = Scheduler(SchedulerConfig(2, 8, 8, block_size=4))
+    s.add("a", 4, 5)
+    s.add("b", 4, 5)
+    s.schedule()
+    s.append_token("a")
+    s.append_token("b")
+    assert s.schedule() == (ScheduledChunk("a", 4, 1, True),)
+    assert s.num_preemptions == 1 and s.recomputed_tokens == 4
+    assert s.block_table("b") == () and s.num_waiting == 1
+    s.finish("a")
+    assert s.schedule() == (ScheduledChunk("b", 0, 5, True),)
+
+
+def test_block_config_validation():
+    for kwargs in ({"block_size": 0}, {"allocation": "bad"}, {"max_cache_tokens": 17}):
+        with pytest.raises(ValueError):
+            SchedulerConfig(**kwargs)
+
+
+@pytest.mark.parametrize("policy", ["continuous", "static"])
+@pytest.mark.parametrize("allocation", ["on_demand", "reserve"])
+@pytest.mark.parametrize("block_size", [1, 2, 4])
+def test_random_accounting(policy, allocation, block_size):
+    import random
+
+    rng = random.Random(42)
+    capacity = 12 * block_size
+    s = Scheduler(SchedulerConfig(4, 5, capacity, policy, block_size, allocation))
+    lengths = [(rng.randint(1, capacity // 2), rng.randint(1, capacity // 2)) for _ in range(12)]
+    outputs = [0] * len(lengths)
+    for i, (prompt, count) in enumerate(lengths):
+        s.add(str(i), prompt, count)
+    for _ in range(2000):
+        if not s.has_work():
+            break
+        chunks = s.schedule()
+        assert sum(c.num_tokens for c in chunks) <= 5
+        assert s.num_running <= 4
+        assert s.allocated_tokens // block_size + s.num_free_blocks == capacity // block_size
+        assert (
+            s.allocated_tokens == sum(len(s.block_table(i)) for i in s.running_ids()) * block_size
+        )
+        for i in s.running_ids():
+            assert len(s.block_table(i)) * block_size >= s._requests[i].computed
+        for chunk in chunks:
+            if chunk.samples:
+                i = int(chunk.request_id)
+                outputs[i] += 1
+                if outputs[i] == lengths[i][1]:
+                    s.finish(chunk.request_id)
+                else:
+                    s.append_token(chunk.request_id)
+    assert not s.has_work()
+    assert outputs == [count for _, count in lengths]
+    assert s.allocated_tokens == s.reserved_tokens == 0
+
+
+def test_growth_and_self_preemption():
+    s = Scheduler(SchedulerConfig(2, 8, 8, block_size=4))
+    s.add("a", 4, 5)
+    s.add("b", 4, 5)
+    s.schedule()
+    s.append_token("b")
+    assert s.schedule() == ()
+    assert s.num_preemptions == 1
+    assert s.block_table("b") == ()
+    s.finish("a")
+    assert s.schedule() == (ScheduledChunk("b", 0, 5, True),)
+    assert len(s.block_table("b")) == 2
+
+
+def test_reservation_limits_admission():
+    for allocation, expected in (("reserve", 1), ("on_demand", 2)):
+        s = Scheduler(SchedulerConfig(2, 8, 8, block_size=4, allocation=allocation))
+        s.add("a", 1, 5)
+        s.add("b", 1, 5)
+        s.schedule()
+        assert s.num_running == expected
+        assert s.num_preemptions == 0
+    with pytest.raises(ValueError, match="request exceeds max_cache_tokens"):
+        s.add("oversized", 9, 1)
+
+
+def test_preemption_requeues_first_and_defers_admission():
+    s = Scheduler(SchedulerConfig(2, 4, 6, block_size=1))
+    s.add("a", 2, 5)
+    s.add("b", 4, 1)
+    assert s.schedule() == (ScheduledChunk("a", 0, 2, True), ScheduledChunk("b", 0, 2, False))
+    assert s.schedule() == (ScheduledChunk("b", 2, 2, True),)
+    s.add("c", 1, 1)
+    s.append_token("a")
+
+    # Evicting b frees four blocks; a needs one and b's next chunk needs only three.
+    assert s.schedule() == (ScheduledChunk("a", 2, 1, True),)
+    assert s.num_preemptions == 1
+    assert s.num_free_blocks == 3
+    assert s.running_ids() == ("a",)
+    assert s.num_waiting == 2
+
+    # The evicted request precedes c and can be admitted on the following step.
+    s.finish("a")
+    assert s.schedule() == (ScheduledChunk("b", 0, 4, True),)
