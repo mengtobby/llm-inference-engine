@@ -11,3 +11,11 @@ they are slow and their numbers vary between runs. Results are written to `bench
 
 All accept `--threads` and `--device` (`--device cuda` on a GPU box), and write to
 `benchmarks/results/` next to the scripts unless `--output-dir` is given.
+
+## Phase 4
+
+Run `python benchmarks/run_phase4.py --threads 8 --device cpu` to compare reserved and
+on-demand cache allocation, sweep block sizes, and measure paged decode gather overhead.
+The workload uses 24 fixed chat questions and greedy decoding, stopping at the model's end
+of answer or 256 generated tokens. Warm-ups are discarded; gather times are medians of seven
+runs. Machine details and settings are saved with the JSON and Markdown results.
