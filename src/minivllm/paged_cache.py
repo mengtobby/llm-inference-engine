@@ -66,12 +66,25 @@ class PagedKVCache:
                 raise ValueError("k and v must match the slot count and cache head shape")
             if tensor.dtype != buffer.dtype or tensor.device != buffer.device:
                 raise ValueError("k and v must match the cache dtype and device")
-        self.keys[layer].view(-1, *shape[1:]).index_copy_(0, slots, k)
-        self.values[layer].view(-1, *shape[1:]).index_copy_(0, slots, v)
+        self.write_unchecked(layer, slots, k, v)
+
+    def write_unchecked(self, layer: int, slots: Tensor, k: Tensor, v: Tensor) -> None:
+        """Write without validation, for callers that validated once per pass (forward_paged).
+
+        `write` checks every call (a sort to find duplicate slots, range checks); the forward pass
+        would otherwise repeat those checks for every layer of every step.
+        """
+        shape = self.keys.shape[3:]
+        self.keys[layer].view(-1, *shape).index_copy_(0, slots, k)
+        self.values[layer].view(-1, *shape).index_copy_(0, slots, v)
 
     def gather(self, layer: int, slots: Tensor) -> tuple[Tensor, Tensor]:
         """Gather copies of cached rows; a Phase 5 kernel removes this copy."""
         self._validate_indices(layer, slots)
+        return self.gather_unchecked(layer, slots)
+
+    def gather_unchecked(self, layer: int, slots: Tensor) -> tuple[Tensor, Tensor]:
+        """Gather without validation, for callers that validated once per pass."""
         shape = self.keys.shape[3:]
         return (
             self.keys[layer].view(-1, *shape).index_select(0, slots),

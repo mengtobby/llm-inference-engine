@@ -86,13 +86,14 @@ def _attention(
     v = linear(x, layer.v_w, layer.v_b).view(count, config.num_kv_heads, config.head_dim)
     q = apply_rope(q, positions, weights.rope)
     k = apply_rope(k, positions, weights.rope)
-    # All writes can precede gathers because chunks never share blocks.
-    cache.write(index, new_slots, k, v)
+    # All writes can precede gathers because chunks never share blocks. Slots were derived
+    # from tables checked in _validate, so the per-call checks are skipped (hot path).
+    cache.write_unchecked(index, new_slots, k, v)
     outputs = []
     for qi, pos, (slots, key_positions) in zip(
         q.split(lengths), positions.split(lengths), histories, strict=True
     ):
-        keys, values = cache.gather(index, slots)
+        keys, values = cache.gather_unchecked(index, slots)
         outputs.append(gqa_attention(qi, keys, values, pos, key_positions))
     return linear(torch.cat(outputs).reshape(count, -1), layer.o_w)
 
