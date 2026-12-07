@@ -546,3 +546,211 @@ Decision:
    engine, cancellation frees the request.
 5. Load generator: percentile maths on fixed numbers; an end-to-end run against the in-process
    app.
+
+---
+
+# Phase 4: paged KV cache
+
+The user started Phase 4 on 2026-12-06 ("move onto phase 4 ... continue") while away, the same
+way Phase 3 was delegated. Each entry is marked `decided (delegated)`: made by Claude on the
+user's behalf, open to being overturned.
+
+## D-026: What Phase 4 changes, and where it runs
+Status: decided (delegated), pending review
+Date: 2026-12-06
+Phase: 4
+
+Context: Phase 3 gives every admitted request its own contiguous cache sized for its worst case
+(`prompt + max_new_tokens - 1` slots), reserved up front. Most requests stop well before
+`max_new_tokens`, so most reserved memory is never written, and fewer requests fit at once.
+
+Options:
+- A. Keep worst-case reservation; shrink waste by asking clients for tight `max_tokens`. Depends
+  on clients; does not help when answers vary in length.
+- B. Paged cache (vLLM's PagedAttention idea): one shared pool of fixed-size blocks; a request
+  takes blocks only as its tokens are written; a per-request block table maps its token positions
+  to blocks anywhere in the pool. Memory now tracks real use, so more requests fit. When the pool
+  runs out mid-generation, some request must give memory back (preemption, D-029).
+- C. Grow each request's contiguous buffer on demand (reallocate and copy when full). Copies the
+  whole history each time it grows, and contiguous free space fragments as requests come and go.
+
+Decision: B. Built and measured on the laptop CPU, like Phase 3 (D-019), with every piece
+device-agnostic. Attention reads a request's history by gathering its blocks into a contiguous
+tensor (a copy, D-030); a GPU kernel that reads blocks in place is Phase 5.
+
+Why: Memory, not compute, limits how many requests a server runs at once. Paging is the
+operating-system answer to the same problem (virtual memory pages): fixed-size pieces, a table
+per process, no need for contiguous space. Waste drops from "everything a request might need" to
+"at most one partly filled block per request".
+
+Consequences: More requests share each forward pass, which Phase 3 showed is where throughput
+comes from. New costs: the gather copy, block-table bookkeeping, and preemption. Phase 2's
+`generate` keeps its own contiguous `KVCache` and stays the reference that the engine must match.
+
+## D-027: Paged storage layout and block size
+Status: decided (delegated), pending review
+Date: 2026-12-06
+Phase: 4
+
+Decision:
+- One pool per engine, allocated once at start: keys and values each shaped
+  `[num_layers, num_blocks, block_size, num_kv_heads, head_dim]`, fp32 zeros, in
+  `minivllm.paged_cache` (`PagedKVCache`, `allocate_paged_cache`). The pool size is
+  `max_cache_tokens` slots, which must be a multiple of `block_size`
+  (`num_blocks = max_cache_tokens // block_size`). Default 16,384 slots = 1,024 blocks
+  ≈ 403 MB on Qwen 0.5B, the same total memory as Phase 3's default.
+- A block table is a tuple of block ids. Token position `p` of a request lives in block
+  `table[p // block_size]` at offset `p % block_size`; its flat slot number is
+  `table[p // block_size] * block_size + p % block_size`.
+- A block holds the same token positions for every layer (one table per request, not per layer).
+- `block_size = 16` by default (vLLM's default), configurable.
+
+Options for block size: small blocks (1–8) waste almost nothing (at most `block_size - 1` empty
+slots per request) but mean long tables and more index work per step; large blocks (64–256) mean
+short tables but waste up to a whole block per request, and a request shorter than a block still
+takes the whole block. 16 is a small waste (≤ 15 slots, under 6% of a 256-token request) with
+short tables. The benchmark sweeps block sizes (D-033) to show the trade-off.
+
+Why: The layout keeps each block a contiguous `[block_size, kv_heads, head_dim]` piece, which is
+what a Phase 5 GPU kernel wants to read. Allocating the pool once means no memory allocation in
+the step loop and a fixed, predictable memory footprint (servers size the pool at start-up).
+
+## D-028: Block allocator
+Status: decided (delegated), pending review
+Date: 2026-12-06
+Phase: 4
+
+Decision: `minivllm.block_manager` (pure Python, no torch): `BlockAllocator(num_blocks)` keeps a
+free list of block ids (a deque); `allocate(n)` is all-or-nothing (returns `n` ids, or `None` if
+fewer than `n` are free, changing nothing); `free(ids)` returns blocks and rejects unknown or
+already-free ids; `num_free`. Helper `blocks_needed(num_tokens, block_size)` = ceiling division.
+
+Options: a free list (O(1) allocate and free, any free block is as good as any other, because a
+block table makes physical position irrelevant) vs a contiguous-range allocator (needed only if
+blocks had to be adjacent, which paging removes). No reference counts yet: no two requests share
+a block until prefix caching (Phase 6), which adds them.
+
+Why: With a block table, fragmentation of free space no longer matters: any free block can serve
+any request. That is the whole point of paging.
+
+## D-029: Scheduler: memory on demand, preemption by recomputation
+Status: decided (delegated), pending review
+Date: 2026-12-06
+Phase: 4
+
+Context: With memory taken on demand, the pool can run out while requests are mid-generation.
+Something must give memory back, or the system deadlocks.
+
+Options when memory runs out:
+- A. Refuse to admit unless the worst case fits (Phase 3). Never runs out, but wastes memory.
+- B. Preempt by swapping: copy a victim's blocks to slower memory (CPU RAM when the cache is on a
+  GPU) and copy them back later. Meaningless here (the cache is already in CPU RAM) and adds a
+  copy path.
+- C. Preempt by recomputation: free the victim's blocks, put it back at the front of the waiting
+  line, keep the tokens it has already generated. When re-admitted it recomputes its cache from
+  its prompt plus generated tokens (one prefill), then continues. vLLM's default in its current
+  (V1) engine.
+
+Decision: C, with A kept as a switch for comparison. In `minivllm.scheduler`:
+1. `SchedulerConfig` gains `block_size` (default 16) and `allocation`: `"on_demand"` (default)
+   or `"reserve"` (Phase 3's worst-case admission rule, expressed in blocks, on the same paged
+   storage, so the benchmark isolates the policy).
+2. The scheduler owns a `BlockAllocator` and each request's block table. Before a request is
+   given `n` tokens to compute, its table is extended to cover `computed + n` tokens.
+3. Running requests are served in admission order. If one cannot get its blocks, the most
+   recently admitted running request is preempted (its blocks freed, `computed` reset to 0, put at
+   the front of the waiting queue), repeatedly, until the allocation succeeds or the request
+   preempts itself.
+4. If anything was preempted this step, no waiting request is admitted this step (stops an
+   immediate re-admit and re-preempt cycle). Otherwise waiting requests are admitted FCFS while
+   their first chunk's blocks are free (in `reserve` mode: while their worst case fits).
+5. A request whose worst case can never fit in the whole pool is rejected when submitted.
+6. Counters: `num_preemptions` and `recomputed_tokens` (cache tokens thrown away and redone).
+
+Why recomputation works with no new machinery: Phase 3's scheduler already describes a request by
+`known` tokens (prompt + generated) and `computed` tokens (in its cache). Preemption just sets
+`computed = 0`; the normal rule then re-runs a prefill over all known tokens, the last chunk
+samples, and generation continues. The request's random generator is untouched, so its next
+sampled token is the same as without preemption.
+
+Why it cannot deadlock: the oldest running request is served first and only ever preempts younger
+ones; since its worst case fits in the whole pool (rule 5), it always finishes, then the next
+oldest, and so on.
+
+Cost: recomputed tokens are wasted compute; the benchmark counts them. Preempting the youngest
+request loses the least work and keeps FCFS fairness.
+
+## D-030: Paged forward pass
+Status: decided (delegated), pending review
+Date: 2026-12-06
+Phase: 4
+
+Decision: `minivllm.paged_model.forward_paged(weights, config, cache, chunks) -> logits` where a
+`PagedChunk` is `(token_ids, start, block_table, needs_logits)` (`start` = tokens already cached).
+Same flattened batch as Phase 3 (D-020): row-wise work once over all tokens. In each layer:
+1. compute Q, K, V for all rows and apply RoPE;
+2. write all new K and V rows into the pool in one indexed copy, at their slots;
+3. per request: gather its history (positions `0 .. start + n - 1`) from the pool with one
+   indexed read, and run Phase 1's `gqa_attention` on it.
+Slot indices are computed once per forward pass, not per layer. Everything is validated before
+any write (token ids, positions within the model limit, tables long enough, block ids in range
+and not repeated, no block shared by two chunks, pool shape, dtype and device).
+
+Options: gather (simple, uses the tested attention function, costs one copy of the history per
+layer per step) vs computing attention block by block without copying (what a PagedAttention
+kernel does; in plain PyTorch on CPU it would be a slow Python loop over blocks). Gather is the
+standard CPU fallback; Phase 5 replaces it with a GPU kernel that reads blocks in place.
+
+Why: Correctness first, with an exact reference (Phase 3's contiguous `forward_batch`), and the
+copy cost measured (D-033) so Phase 5 has a number to beat. Phase 3's `forward_batch` stays
+unchanged as that reference.
+
+## D-031: Engine and server changes
+Status: decided (delegated), pending review
+Date: 2026-12-06
+Phase: 4
+
+Decision: `LLMEngine` allocates one `PagedKVCache` at start and no longer creates per-request
+caches; each step builds `PagedChunk`s from the scheduler's chunks and block tables and calls
+`forward_paged`. A preempted request keeps its generated tokens, sampling settings and generator.
+`EngineStats` keeps its fields (`reserved_cache_tokens` now means slots unavailable to new
+requests: allocated blocks in `on_demand` mode, worst-case reservations in `reserve` mode) and
+adds `allocated_cache_tokens`, `num_preemptions` and `recomputed_tokens`. The server gains
+`--block-size` and `--allocation` flags; its API does not change.
+
+## D-032: Phase 4 tests
+Status: decided (delegated), pending review
+Date: 2026-12-06
+Phase: 4
+
+Decision (tests first, as before):
+1. Allocator: all-or-nothing, free list reuse, double free and unknown ids rejected, no leaks.
+2. Paged storage: slot numbers for hand-worked tables; write then gather returns what was written;
+   invalid tables rejected before any change.
+3. `forward_paged` vs Phase 3 `forward_batch` on the same mixed batch (prompt chunks + decode
+   tokens), using shuffled, non-adjacent block tables (an identity table would hide indexing
+   bugs): logits within 1e-5 on tiny models, gathered K/V equal to the contiguous caches.
+4. Scheduler: on-demand growth one block at a time; preemption picks the most recently admitted;
+   a preempted request is re-admitted first and recomputes; no admission in a step that preempted;
+   `reserve` mode reproduces Phase 3's admission; random simulations checking at every step that
+   allocated blocks + free blocks = pool size, and every request finishes.
+5. Engine vs Phase 2 `generate` under pools small enough to force preemptions (greedy and seeded
+   sampling): every request's tokens identical, and `num_preemptions > 0` to prove the path ran.
+   Real model (`model` mark): the five standard prompts in a tight pool with preemption = Phase 2.
+6. Existing server, load generator and benchmark tests keep passing.
+
+## D-033: Phase 4 benchmark
+Status: decided (delegated), pending review
+Date: 2026-12-06
+Phase: 4
+
+Decision: `benchmarks/run_phase4.py` (method from D-016), on a realistic workload: 24 fixed chat
+questions (short and long answers), greedy, `max_tokens = 256` declared, stopping naturally at the
+end-of-answer token, so declared length and real length differ as they do in practice.
+1. Reservation vs on demand: the same 2,048-slot pool (≈ 50 MB), `reserve` vs `on_demand`, plus
+   `on_demand` in a 1,024-slot pool to force preemptions. Reports total time, output tokens/s,
+   mean requests running per step, slots held vs used, preemptions, recomputed tokens, latency,
+   and whether every answer is identical across configurations.
+2. Block size sweep (1, 8, 16, 64, 256) at 2,048 slots: throughput, mean running, wasted slots.
+3. Gather cost: one decode step with B requests (B = 1, 16) of 256 tokens of history, Phase 3
+   contiguous `forward_batch` vs `forward_paged`.
