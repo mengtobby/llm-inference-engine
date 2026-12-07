@@ -3,7 +3,7 @@
 import random
 import statistics
 import time
-from collections.abc import Collection, Sequence
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import replace
 
 from minivllm.batch_model import SequenceChunk, forward_batch
@@ -104,14 +104,28 @@ def bench_allocation(
     return rows
 
 
-def _median_ms(fn, repeats: int) -> float:
-    fn()
-    times = []
-    for _ in range(repeats):
-        start = time.perf_counter()
-        fn()
-        times.append((time.perf_counter() - start) * 1000)
-    return statistics.median(times)
+def _paired_ms(
+    first: Callable[[], object], second: Callable[[], object], repeats: int
+) -> tuple[float, float, float]:
+    """Time two variants alternately; return both medians and the median paired overhead in %.
+
+    A laptop's speed drifts during a run (heat, power states). Timing all of A and then all of B
+    lets that drift masquerade as a difference, so A and B alternate (order flipped every repeat)
+    and each A/B pair is compared directly.
+    """
+    first()
+    second()  # warm-ups, discarded (D-016)
+    first_ms: list[float] = []
+    second_ms: list[float] = []
+    overheads: list[float] = []
+    for i in range(repeats):
+        order = [(first, first_ms), (second, second_ms)]
+        for fn, times in order if i % 2 == 0 else order[::-1]:
+            start = time.perf_counter()
+            fn()
+            times.append((time.perf_counter() - start) * 1000)
+        overheads.append((second_ms[-1] - first_ms[-1]) / first_ms[-1] * 100)
+    return statistics.median(first_ms), statistics.median(second_ms), statistics.median(overheads)
 
 
 def bench_gather(
@@ -122,7 +136,7 @@ def bench_gather(
     block_size: int,
     repeats: int,
 ) -> list[dict[str, object]]:
-    """Compare decode passes with contiguous and shuffled paged histories."""
+    """Compare decode passes with contiguous and shuffled paged histories, timed in pairs."""
     if (
         not batch_sizes
         or any(type(b) is not int or b < 1 for b in batch_sizes)
@@ -154,11 +168,10 @@ def bench_gather(
             PagedChunk((0,), history, tuple(blocks[i * per_request : (i + 1) * per_request]), True)
             for i in range(batch)
         ]
-        contiguous_ms = _median_ms(
-            lambda chunks=chunks: forward_batch(weights, config, chunks), repeats
-        )
-        paged_ms = _median_ms(
-            lambda pool=pool, paged=paged: forward_paged(weights, config, pool, paged), repeats
+        contiguous_ms, paged_ms, overhead = _paired_ms(
+            lambda chunks=chunks: forward_batch(weights, config, chunks),
+            lambda pool=pool, paged=paged: forward_paged(weights, config, pool, paged),
+            repeats,
         )
         rows.append(
             {
@@ -167,7 +180,7 @@ def bench_gather(
                 "block_size": block_size,
                 "contiguous_ms": contiguous_ms,
                 "paged_ms": paged_ms,
-                "overhead_pct": (paged_ms - contiguous_ms) / contiguous_ms * 100,
+                "overhead_pct": overhead,
             }
         )
     return rows

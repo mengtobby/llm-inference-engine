@@ -65,8 +65,8 @@ def main(argv: list[str] | None = None) -> int:
         "block_sizes": [1, 8, 16, 64, 256],
         "gather_batch_sizes": [1, 16],
         "history": 256,
-        "gather_block_size": 16,
-        "repeats": 7,
+        "gather_block_sizes": [1, 16, 256],
+        "repeats": 15,
     }
     logging.info("Loading model and tokenizer")
     directory = find_model_dir()
@@ -95,14 +95,19 @@ def main(argv: list[str] | None = None) -> int:
         weights, config, prompts, settings["max_new_tokens"], stop_ids, sizes
     )
     logging.info("Measuring gather cost")
-    gather = bench_gather(
-        weights,
-        config,
-        settings["gather_batch_sizes"],
-        settings["history"],
-        settings["gather_block_size"],
-        settings["repeats"],
-    )
+    # Batch sizes 1 and 16 at the default block size; other block sizes at batch 16 only.
+    gather = [
+        row
+        for size in settings["gather_block_sizes"]
+        for row in bench_gather(
+            weights,
+            config,
+            settings["gather_batch_sizes"] if size == 16 else [16],
+            settings["history"],
+            size,
+            settings["repeats"],
+        )
+    ]
     result = {
         "machine": machine_info(),
         "settings": settings,
