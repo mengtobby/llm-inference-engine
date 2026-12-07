@@ -203,3 +203,24 @@ def test_reservation_limits_admission():
         assert s.num_preemptions == 0
     with pytest.raises(ValueError, match="request exceeds max_cache_tokens"):
         s.add("oversized", 9, 1)
+
+
+def test_preemption_requeues_first_and_defers_admission():
+    s = Scheduler(SchedulerConfig(2, 4, 6, block_size=1))
+    s.add("a", 2, 5)
+    s.add("b", 4, 1)
+    assert s.schedule() == (ScheduledChunk("a", 0, 2, True), ScheduledChunk("b", 0, 2, False))
+    assert s.schedule() == (ScheduledChunk("b", 2, 2, True),)
+    s.add("c", 1, 1)
+    s.append_token("a")
+
+    # Evicting b frees four blocks; a needs one and b's next chunk needs only three.
+    assert s.schedule() == (ScheduledChunk("a", 2, 1, True),)
+    assert s.num_preemptions == 1
+    assert s.num_free_blocks == 3
+    assert s.running_ids() == ("a",)
+    assert s.num_waiting == 2
+
+    # The evicted request precedes c and can be admitted on the following step.
+    s.finish("a")
+    assert s.schedule() == (ScheduledChunk("b", 0, 4, True),)
