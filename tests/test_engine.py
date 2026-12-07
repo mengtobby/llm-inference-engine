@@ -22,7 +22,9 @@ def model(tmp_path_factory):
         SchedulerConfig(),
         SchedulerConfig(max_num_seqs=1),
         SchedulerConfig(max_num_seqs=3, max_num_batched_tokens=8),
-        SchedulerConfig(max_cache_tokens=55),
+        SchedulerConfig(max_cache_tokens=64),
+        SchedulerConfig(block_size=1, allocation="reserve", max_cache_tokens=55),
+        SchedulerConfig(max_num_seqs=6, max_cache_tokens=56, block_size=4),
         SchedulerConfig(policy="static"),
     ],
 )
@@ -31,7 +33,7 @@ def test_parity(model, limits):
     engine = LLMEngine(weights, config, limits)
     cases = [
         (tuple(range(1, n + 1)), out)
-        for n, out in [(1, 1), (3, 4), (8, 6), (16, 3), (30, 8), (40, 12)]
+        for n, out in [(40, 12), (8, 6), (16, 3), (30, 8), (3, 4), (1, 1)]
     ]
     expected = {}
     for i, (prompt, count) in enumerate(cases):
@@ -40,6 +42,10 @@ def test_parity(model, limits):
     assert drain(engine) == expected
     assert engine.stats().reserved_cache_tokens == 0
     assert engine.stats().used_cache_tokens == 0
+    assert engine.stats().allocated_cache_tokens == 0
+    if limits.max_cache_tokens == 56:
+        assert engine.stats().num_preemptions > 0
+        assert engine.stats().recomputed_tokens > 0
 
 
 def test_sampling_arrivals_and_stats(model):
@@ -113,3 +119,17 @@ def test_seed_range_is_validated_before_queueing(model):
     engine.add_request([1], 2, seed=2**64 - 1)
     engine.add_request([1], 2, seed=-(2**63))
     assert len(drain(engine)) == 2
+
+
+def test_seeded_sampling_survives_preemption(model):
+    weights, config = model
+    limits = SchedulerConfig(max_num_seqs=6, max_cache_tokens=56, block_size=4)
+    engine = LLMEngine(weights, config, limits)
+    params = SamplingParams(temperature=0.8, top_k=20, top_p=0.9)
+    cases = [(tuple(range(1, n + 1)), out) for n, out in [(40, 12), (8, 6), (16, 3), (30, 8)]]
+    expected = {}
+    for i, (prompt, count) in enumerate(cases):
+        engine.add_request(prompt, count, params, seed=i, request_id=str(i))
+        expected[str(i)] = generate(weights, config, prompt, count, params, seed=i).token_ids
+    assert drain(engine) == expected
+    assert engine.stats().num_preemptions > 0
