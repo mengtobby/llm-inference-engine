@@ -20,6 +20,7 @@ from minivllm.config import load_config
 from minivllm.engine import LLMEngine, RequestOutput
 from minivllm.generate import find_model_dir, new_text
 from minivllm.hub import load_stop_ids
+from minivllm.paged_model import ATTENTION_BACKENDS
 from minivllm.sampling import SamplingParams
 from minivllm.scheduler import SchedulerConfig
 from minivllm.tokenizer import Tokenizer, load_tokenizer
@@ -351,6 +352,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--policy", default="continuous")
     parser.add_argument("--block-size", type=int, default=16)
     parser.add_argument("--allocation", default="on_demand")
+    parser.add_argument("--attention", default="batched", choices=ATTENTION_BACKENDS)
     args = parser.parse_args(argv)
     try:
         limits = SchedulerConfig(
@@ -371,7 +373,7 @@ def main(argv: list[str] | None = None) -> int:
     directory = find_model_dir()
     config = load_config(directory)
     weights = load_weights(directory, config, device=args.device)
-    engine = LLMEngine(weights, config, limits, load_stop_ids(directory))
+    engine = LLMEngine(weights, config, limits, load_stop_ids(directory), args.attention)
     uvicorn.run(create_app(engine, load_tokenizer(directory)), host=args.host, port=args.port)
     return 0
 

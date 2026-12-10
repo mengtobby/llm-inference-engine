@@ -10,7 +10,7 @@ from minivllm.block_manager import blocks_needed
 from minivllm.config import ModelConfig
 from minivllm.generation import cache_slots_needed, validate_request
 from minivllm.paged_cache import allocate_paged_cache
-from minivllm.paged_model import PagedChunk, forward_paged
+from minivllm.paged_model import ATTENTION_BACKENDS, PagedChunk, forward_paged
 from minivllm.sampling import GREEDY, SamplingParams, make_generator, sample_next
 from minivllm.scheduler import ScheduledChunk, Scheduler, SchedulerConfig
 from minivllm.weights import ModelWeights
@@ -61,6 +61,9 @@ class LLMEngine:
 
     Request bookkeeping is mutable under D-022.
 
+    Batched attention is the fastest correct CPU default; Triton targets GPUs and uses a slow
+    interpreter on CPU.
+
     This engine is not thread-safe.
     """
 
@@ -70,7 +73,11 @@ class LLMEngine:
         config: ModelConfig,
         scheduler_config: SchedulerConfig = SchedulerConfig(),  # noqa: B008
         stop_ids: Collection[int] = (),
+        attention: str = "batched",
     ):
+        if attention not in ATTENTION_BACKENDS:
+            raise ValueError(f"unknown attention backend: {attention}")
+        self.attention = attention
         self.weights = weights
         self.config = config
         self.cache = allocate_paged_cache(
@@ -187,7 +194,7 @@ class LLMEngine:
         if not chunks:
             return []
         logits = forward_paged(
-            self.weights, self.config, self.cache, [self._chunk(c) for c in chunks]
+            self.weights, self.config, self.cache, [self._chunk(c) for c in chunks], self.attention
         )
         outputs = []
         row = 0
