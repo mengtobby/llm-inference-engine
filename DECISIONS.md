@@ -983,7 +983,11 @@ Decision:
   chunk, *before* the engine runs the forward pass that writes their K/V. So a block's hash is
   registered at the start of the next `schedule()` (and in `finish` and `_preempt`, before the
   blocks are released). Otherwise a request admitted in the same step could "hit" a block whose
-  K/V has not been written yet.
+  K/V the scheduler has only promised, not yet seen written. (Our forward pass writes every new
+  key before reading any, per layer, so such a hit would happen to read correct data; relying on
+  that would tie the scheduler to the forward pass's internal order and break the simple rule
+  "no block is written by one chunk while in another's table". The delay only costs a hit when
+  two identical prompts arrive in the very same step.)
 - Newly written tokens always go to private blocks: a hit covers only full blocks before position
   `known − 1`, so every position the request writes is in a block allocated for it alone.
 - Counters: `prefix_hit_tokens` and `prefix_query_tokens` (tokens looked up), cumulative.
