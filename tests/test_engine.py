@@ -156,3 +156,8 @@ def test_seeded_sampling_survives_preemption(model):
         expected[str(i)] = generate(weights, config, prompt, count, params, seed=i).token_ids
     assert drain(engine) == expected
     assert engine.stats().num_preemptions > 0
+
+
+def test_triton_shape_rejected_at_construction(model):
+    with pytest.raises(ValueError, match="power-of-two"):
+        LLMEngine(*model, SchedulerConfig(max_cache_tokens=48, block_size=12), attention="triton")

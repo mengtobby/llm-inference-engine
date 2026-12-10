@@ -10,7 +10,7 @@ from minivllm.block_manager import blocks_needed
 from minivllm.config import ModelConfig
 from minivllm.generation import cache_slots_needed, validate_request
 from minivllm.paged_cache import allocate_paged_cache
-from minivllm.paged_model import ATTENTION_BACKENDS, PagedChunk, forward_paged
+from minivllm.paged_model import ATTENTION_BACKENDS, PagedChunk, check_triton_shapes, forward_paged
 from minivllm.sampling import GREEDY, SamplingParams, make_generator, sample_next
 from minivllm.scheduler import ScheduledChunk, Scheduler, SchedulerConfig
 from minivllm.weights import ModelWeights
@@ -77,6 +77,8 @@ class LLMEngine:
     ):
         if attention not in ATTENTION_BACKENDS:
             raise ValueError(f"unknown attention backend: {attention}")
+        if attention == "triton":
+            check_triton_shapes(scheduler_config.block_size, config.head_dim)
         self.attention = attention
         self.weights = weights
         self.config = config

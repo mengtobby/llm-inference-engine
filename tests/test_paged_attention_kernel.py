@@ -1,3 +1,6 @@
+import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -57,3 +60,44 @@ def test_package_does_not_import_triton():
     import minivllm.kernels
 
     assert "import triton" not in Path(minivllm.kernels.__file__).read_text()
+
+
+@pytest.mark.parametrize("table,length", [(-1, 1), (1, 1), (0, 0), (0, 5)])
+def test_kernel_rejects_invalid_indices(table, length):
+    q = torch.randn(1, 2, 16)
+    cache = torch.randn(1, 4, 2, 16)
+    with pytest.raises(ValueError):
+        paged_attention_decode(
+            q,
+            cache,
+            cache,
+            torch.tensor([[table]], dtype=torch.int32),
+            torch.tensor([length], dtype=torch.int32),
+            0.25,
+        )
+
+
+def test_imports_in_clean_process():
+    env = os.environ.copy()
+    env["PYTHONPATH"] = (
+        str(Path(__file__).resolve().parents[1] / "src") + os.pathsep + env.get("PYTHONPATH", "")
+    )
+    code = """
+import sys
+import torch
+import minivllm, minivllm.kernels, minivllm.paged_model, minivllm.engine, minivllm.server
+from minivllm.decode_attention import make_decode_batch, batched_decode_attention
+batch = make_decode_batch([[0]], [1], 4, 'cpu')
+q = torch.randn(1, 2, 16)
+k = torch.randn(1, 4, 2, 16)
+batched_decode_attention(q, k, k, batch, 0.25)
+print('triton' in sys.modules)
+"""
+    assert (
+        subprocess.check_output([sys.executable, "-c", code], env=env, text=True).strip() == "False"
+    )
+    env["TRITON_INTERPRET"] = "0"
+    code = (
+        "import os; import minivllm.kernels.paged_attention; print(os.environ['TRITON_INTERPRET'])"
+    )
+    assert subprocess.check_output([sys.executable, "-c", code], env=env, text=True).strip() == "0"

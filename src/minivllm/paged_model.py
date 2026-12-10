@@ -26,6 +26,23 @@ class PagedChunk:
     needs_logits: bool
 
 
+def check_triton_shapes(block_size: int, head_dim: int) -> None:
+    """Reject shapes unsupported by the Triton kernel before any cache writes."""
+    if any(type(x) is not int or x < 1 or x & (x - 1) for x in (block_size, head_dim)):
+        raise ValueError("triton attention needs power-of-two block_size and head_dim")
+
+
+@dataclass(frozen=True)
+class _StepIndex:
+    ids: Tensor
+    lengths: list[int]
+    positions: Tensor
+    new_slots: Tensor
+    histories: list[tuple[Tensor, Tensor] | None]
+    rows: Tensor | None
+    batch: DecodeBatch | None
+
+
 def _validate(
     weights: ModelWeights, config: ModelConfig, cache: PagedKVCache, chunks: Sequence[PagedChunk]
 ) -> None:
@@ -153,6 +170,8 @@ def _attention(
                 batch.block_tables,
                 batch.context_lens,
                 config.head_dim**-0.5,
+                # Tables were checked before writing; avoid a device sync here.
+                validate=False,
             )
         else:
             out[rows] = batched_decode_attention(
@@ -163,17 +182,10 @@ def _attention(
     return linear(out.reshape(count, -1), layer.o_w)
 
 
-def forward_paged(
-    weights: ModelWeights,
-    config: ModelConfig,
-    cache: PagedKVCache,
-    chunks: Sequence[PagedChunk],
-    attention: str = "loop",
-) -> Tensor:
-    """Gather prompt history; decode gathers in a batch or reads blocks in a kernel."""
-    if attention not in ATTENTION_BACKENDS:
-        raise ValueError(f"unknown attention backend: {attention}")
-    _validate(weights, config, cache, chunks)
+def _step_index(
+    weights: ModelWeights, cache: PagedKVCache, chunks: Sequence[PagedChunk], attention: str
+) -> _StepIndex:
+    """Prepare shared token and cache indices once for all layers."""
     device = weights.embed.device
     rows, batch = _decode_plan(chunks, cache, device) if attention != "loop" else (None, None)
     ids = torch.tensor([token for chunk in chunks for token in chunk.token_ids], device=device)
@@ -193,8 +205,36 @@ def forward_paged(
         else None
         for c in chunks
     ]
+    return _StepIndex(ids, lengths, positions, new_slots, histories, rows, batch)
+
+
+def _logit_rows(chunks: Sequence[PagedChunk]) -> list[int]:
+    """Select the final token of each chunk requesting logits."""
+    selected = []
+    offset = 0
+    for chunk in chunks:
+        offset += len(chunk.token_ids)
+        if chunk.needs_logits:
+            selected.append(offset - 1)
+    return selected
+
+
+def forward_paged(
+    weights: ModelWeights,
+    config: ModelConfig,
+    cache: PagedKVCache,
+    chunks: Sequence[PagedChunk],
+    attention: str = "loop",
+) -> Tensor:
+    """Gather prompt history; decode gathers in a batch or reads blocks in a kernel."""
+    if attention not in ATTENTION_BACKENDS:
+        raise ValueError(f"unknown attention backend: {attention}")
+    _validate(weights, config, cache, chunks)
+    if attention == "triton":
+        check_triton_shapes(cache.block_size, config.head_dim)
+    step = _step_index(weights, cache, chunks, attention)
     with torch.inference_mode():
-        x = embed(weights, ids)
+        x = embed(weights, step.ids)
         for index, layer in enumerate(weights.layers):
             normalized = rms_norm(x, layer.input_norm, config.rms_norm_eps)
             h = x + _attention(
@@ -203,14 +243,14 @@ def forward_paged(
                 config,
                 weights,
                 normalized,
-                positions,
+                step.positions,
                 cache,
-                new_slots,
-                histories,
-                lengths,
+                step.new_slots,
+                step.histories,
+                step.lengths,
                 attention,
-                rows,
-                batch,
+                step.rows,
+                step.batch,
             )
             x = h + swiglu_mlp(
                 rms_norm(h, layer.post_attn_norm, config.rms_norm_eps),
@@ -218,12 +258,7 @@ def forward_paged(
                 layer.up_w,
                 layer.down_w,
             )
-        selected = []
-        offset = 0
-        for chunk in chunks:
-            offset += len(chunk.token_ids)
-            if chunk.needs_logits:
-                selected.append(offset - 1)
+        selected = _logit_rows(chunks)
         return (
             final_logits(weights, config, x[selected]).float()
             if selected
