@@ -143,7 +143,7 @@ def _format_cell(key: str, value: object) -> str:
         return str(value)
     if key.endswith("_bytes"):
         return f"{value / 1e6:.2f} MB"
-    if key == "speedup":
+    if key == "speedup" or key.endswith("_speedup"):
         return f"{value:.1f}x"
     if isinstance(value, int):
         return str(value)

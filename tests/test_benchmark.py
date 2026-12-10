@@ -31,8 +31,8 @@ def test_benchmarks(tmp_path):
 
 def test_markdown_rounds_for_reading():
     rows = [{"mode": "cache", "total_ms": 3611.6393, "ms": 62.858441, "used_bytes": 13344768}]
-    rows.append({"mode": "x", "speedup": 14.92463, "tokens": 512})
+    rows.append({"mode": "x", "speedup": 14.92463, "tokens": 512, "batched_speedup": 2.04})
     table = to_markdown(rows)
     assert "| cache | 3612 | 62.9 | 13.34 MB |" in table
-    assert "14.9x" in table and "| 512 |" in table
+    assert "14.9x" in table and "| 512 |" in table and "2.0x" in table
     assert to_markdown([]) == ""

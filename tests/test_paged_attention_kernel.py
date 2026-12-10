@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 import torch
+from hf_oracle import make_tiny_hf_checkpoint
 from test_decode_attention import reference
 
 from minivllm.decode_attention import batched_decode_attention, make_decode_batch
@@ -62,11 +63,19 @@ def test_package_does_not_import_triton():
     assert "import triton" not in Path(minivllm.kernels.__file__).read_text()
 
 
-@pytest.mark.parametrize("table,length", [(-1, 1), (1, 1), (0, 0), (0, 5)])
-def test_kernel_rejects_invalid_indices(table, length):
+@pytest.mark.parametrize(
+    "table,length,message",
+    [
+        (-1, 1, "block ids"),
+        (1, 1, "block ids"),
+        (0, 0, "context lengths"),
+        (0, 5, "context lengths"),
+    ],
+)
+def test_kernel_rejects_invalid_indices(table, length, message):
     q = torch.randn(1, 2, 16)
     cache = torch.randn(1, 4, 2, 16)
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match=message):
         paged_attention_decode(
             q,
             cache,
@@ -77,25 +86,30 @@ def test_kernel_rejects_invalid_indices(table, length):
         )
 
 
-def test_imports_in_clean_process():
+def test_imports_in_clean_process(tmp_path):
+    """A fresh interpreter (this one already imported triton) serves on the default backend."""
     env = os.environ.copy()
     env["PYTHONPATH"] = (
         str(Path(__file__).resolve().parents[1] / "src") + os.pathsep + env.get("PYTHONPATH", "")
     )
+    path = make_tiny_hf_checkpoint(tmp_path, seed=3)
     code = """
 import sys
-import torch
-import minivllm, minivllm.kernels, minivllm.paged_model, minivllm.engine, minivllm.server
-from minivllm.decode_attention import make_decode_batch, batched_decode_attention
-batch = make_decode_batch([[0]], [1], 4, 'cpu')
-q = torch.randn(1, 2, 16)
-k = torch.randn(1, 4, 2, 16)
-batched_decode_attention(q, k, k, batch, 0.25)
+import minivllm, minivllm.kernels, minivllm.server
+from minivllm.config import load_config
+from minivllm.engine import LLMEngine, drain
+from minivllm.weights import load_weights
+config = load_config(sys.argv[1])
+engine = LLMEngine(load_weights(sys.argv[1], config), config)
+engine.add_request([1, 2, 3, 4, 5], 4)
+engine.add_request([6, 7], 4)
+assert engine.attention == 'batched' and len(drain(engine)) == 2
 print('triton' in sys.modules)
 """
-    assert (
-        subprocess.check_output([sys.executable, "-c", code], env=env, text=True).strip() == "False"
-    )
+    output = subprocess.check_output(
+        [sys.executable, "-c", code, str(path)], env=env, text=True
+    ).strip()
+    assert output == "False"
     env["TRITON_INTERPRET"] = "0"
     code = (
         "import os; import minivllm.kernels.paged_attention; print(os.environ['TRITON_INTERPRET'])"

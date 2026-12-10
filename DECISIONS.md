@@ -879,7 +879,9 @@ Phase: 5
 
 Decision: `benchmarks/run_phase5.py`:
 1. Decode-step time for B = 1, 4, 8, 16 requests with 256 tokens of history: `loop` vs `batched`
-   (and `triton` when on a GPU), timed in alternating pairs (Phase 4's method).
+   (and `triton` when on a GPU), timed round-robin: every repeat runs each backend once, in an
+   order rotated each repeat, and each backend's speedup is the median of its same-repeat ratio
+   to `loop` (Phase 4's paired method, generalized to more than two backends after review).
 2. End to end: Phase 4's 24-question chat workload, `loop` vs `batched`, in the same run;
    deterministic counts plus within-run time ratio.
 3. Profile: `torch.profiler` over one batch-16 decode step per backend; the top operators by
