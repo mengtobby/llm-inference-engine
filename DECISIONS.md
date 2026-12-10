@@ -888,3 +888,161 @@ Decision: `benchmarks/run_phase5.py`:
    self time and the number of operator calls, saved as a table: the "profile shows where time
    goes" deliverable.
 On a GPU the same script adds the `triton` backend and records CUDA time.
+
+# Phase 6: prefix caching
+
+The user delegated Phases 5–7 on 2026-12-09 ("do the rest of the project"); each decision below
+is recorded with its options and reasons so it can be reviewed and reversed.
+
+## D-040: Which kind of prefix caching
+Status: decided (delegated), pending review
+Date: 2026-12-09
+Phase: 6
+
+Context: Many requests start with the same tokens: a system prompt, a few-shot preamble, the
+earlier turns of a chat. Their keys and values for those tokens are identical (attention is
+causal: the K/V at position p depends only on tokens 0..p), so computing them again is waste.
+Prefix caching keeps finished blocks around and lets a new request reuse them.
+
+Options:
+- A. Hash-based, block-granular (vLLM's "automatic prefix caching"): each full block gets a hash
+  of its tokens *and everything before it*; a dictionary maps hash -> physical block; a new
+  request looks up its blocks one by one and stops at the first miss.
+- B. Radix tree (SGLang's RadixAttention): a token-level tree of all cached sequences; matches at
+  token granularity and makes branching structure explicit, but needs a tree with splitting,
+  per-node reference counts and its own eviction walk.
+- C. Explicit API (the caller names a prefix to pin). Simple, but every client must cooperate.
+
+Decision: A.
+
+Why: It reuses Phase 4's blocks and block tables directly: a hit is just "put an existing block id
+in the new request's table". It is automatic (no client changes), and the data structure is a
+dictionary plus reference counts. Cost: reuse happens only in whole blocks, so up to
+`block_size − 1` tokens of a shared prefix are recomputed (block size now also sets hit
+granularity, another side of the Phase 4 trade-off).
+
+## D-041: The block hash
+Status: decided (delegated), pending review
+Date: 2026-12-09
+Phase: 6
+
+Decision: only **full** blocks get a hash. `hash_i = sha256(hash_{i−1} ‖ tokens of block i)` with
+the tokens packed as 8-byte little-endian integers and `hash_{−1}` a fixed 32-byte seed. Pure
+Python (`hashlib`), in `minivllm.prefix_cache.block_hashes(token_ids, block_size)`.
+
+Why chained: two blocks with the same 16 tokens at different places in different conversations
+have different K/V (the earlier tokens differ), so the hash must cover the whole prefix. Chaining
+does that in O(block) work per block instead of rehashing the prefix.
+
+Why sha256 rather than Python's `hash()`: a collision would hand one request another request's
+keys and values: wrong output, and across users a data leak. Python's 64-bit hash of a tuple is
+not collision-resistant (and is randomized per process); vLLM moved to sha256 for this reason.
+Hashing costs microseconds per block, negligible next to a forward pass.
+
+Why only full blocks: a partly filled block is still being written; its contents (and hash) are
+not final.
+
+## D-042: Reference-counted blocks and an evictable cache
+Status: decided (delegated), pending review
+Date: 2026-12-09
+Phase: 6
+
+Decision: a new `PrefixCachingAllocator` in `minivllm/prefix_cache.py` (the Phase 4
+`BlockAllocator` stays for caching-off runs):
+- every block has a **reference count** (how many running requests have it in their table);
+- a **hash table** maps hash -> block for blocks whose contents are complete and known;
+- the **free queue** (an `OrderedDict`, so a block can be pulled out of the middle in O(1)) holds
+  every block with count 0, *including cached ones*. A cached block with count 0 is "free but
+  still remembered": a later request can revive it (hit), or `allocate` can take it when it
+  reaches the front of the queue, at which point its hash is forgotten (eviction).
+- `free` decrements counts and appends blocks that reach 0 to the back of the queue **in reverse
+  table order**, so a request's last blocks (least likely to be shared) are evicted before its
+  first ones (most likely shared: system prompts).
+
+Why: Eviction is lazy and LRU-like for free: nothing is thrown away until memory is actually
+needed, and the least recently released block goes first. Cached-but-unused blocks count as
+free memory, so caching never reduces capacity.
+
+## D-043: Scheduler integration
+Status: decided (delegated), pending review
+Date: 2026-12-09
+Phase: 6
+
+Decision:
+- `SchedulerConfig(..., enable_prefix_caching: bool = False)`. It requires `allocation="on_demand"`
+  (ValueError otherwise): with sharing, "slots promised to a request" stops being a clean sum.
+- The scheduler must now know token ids: `add(request_id, prompt_len, max_new_tokens,
+  prompt_ids=None)` and `append_token(request_id, token_id=None)`; both are required when
+  caching is on (ValueError otherwise) and optional when it is off, so Phase 3–5 callers keep
+  working unchanged.
+- **Lookup at admission** (also re-admission after preemption): hash the full blocks inside the
+  first `known − 1` tokens, take the longest run of cached blocks from the start, increment their
+  counts, put them at the front of the table and set `computed` to the hit length. At least one
+  token is always computed, because the model must produce logits for the last token.
+- **Registration is delayed one step.** The scheduler marks tokens computed when it hands out a
+  chunk, *before* the engine runs the forward pass that writes their K/V. So a block's hash is
+  registered at the start of the next `schedule()` (and in `finish` and `_preempt`, before the
+  blocks are released). Otherwise a request admitted in the same step could "hit" a block whose
+  K/V has not been written yet.
+- Newly written tokens always go to private blocks: a hit covers only full blocks before position
+  `known − 1`, so every position the request writes is in a block allocated for it alone.
+- Counters: `prefix_hit_tokens` and `prefix_query_tokens` (tokens looked up), cumulative.
+- Liveness is unchanged: the oldest request only preempts younger ones; once alone it holds every
+  referenced block, and its own table never repeats a block (the chain hash includes the
+  position's whole prefix), so the Phase 4 "any single request fits" argument still holds.
+
+Why: Admission is the only moment a request's history is empty, so it is the natural place to
+skip work. Preempted requests benefit automatically: their own blocks are often still cached when
+they return, which makes recompute-preemption cheaper.
+
+## D-044: Forward pass, engine, server
+Status: decided (delegated), pending review
+Date: 2026-12-09
+Phase: 6
+
+Decision:
+- `forward_paged` validation is relaxed: a block may appear in several chunks' tables if no
+  chunk writes to it this step; the blocks a chunk writes (those covering `[start, end)`) must
+  appear in no other chunk's table. The kernel paths need no change (they already read through
+  tables).
+- `LLMEngine` passes prompt and sampled token ids to the scheduler. `RequestOutput` gains
+  `num_cached_tokens` (prompt tokens reused at first admission); `EngineStats` gains
+  `prefix_hit_tokens`, `prefix_query_tokens` and `computed_tokens` (every token run through the
+  model so far: the deterministic measure of work the benchmark compares).
+- Server: `--enable-prefix-caching`; responses report reused tokens in OpenAI's field
+  `usage.prompt_tokens_details.cached_tokens`.
+- Default off. vLLM's current engine turns it on by default because it costs almost nothing; here
+  it stays off so Phases 3–5 numbers remain reproducible and Phase 6 compares on vs off
+  explicitly.
+
+## D-045: Phase 6 tests
+Status: decided (delegated), pending review
+Date: 2026-12-09
+Phase: 6
+
+Decision:
+1. Hashes: deterministic; same tokens in a different prefix give a different hash; partial blocks
+   get none.
+2. Allocator: counts, hit revival from the free queue, eviction forgets the hash, reverse-order
+   release, duplicate registration ignored, accounting invariants.
+3. Scheduler: a second request with the same prompt hits after the first is computed; no hit in
+   the same step; the hit stops at `known − 1`; a preempted request re-hits its own blocks;
+   seeded random simulations with shared prefixes check at every step that block counts add up,
+   that each written block has count 1, and that every request finishes.
+4. `forward_paged`: shared read-only blocks allowed; a shared written block rejected.
+5. Engine: with caching on, every request's tokens equal Phase 2 `generate` (greedy and seeded),
+   including under preemption, with `prefix_hit_tokens > 0`.
+6. Real model (`model` mark): prompts with a common system prompt, caching on = Phase 2 greedy.
+
+## D-046: Phase 6 benchmark
+Status: decided (delegated), pending review
+Date: 2026-12-09
+Phase: 6
+
+Decision: `benchmarks/run_phase6.py` on the real model, caching off vs on, same run:
+1. **Shared system prompt** (a long instruction block of a few hundred tokens) in front of
+   Phase 4's 24 chat questions, 64 new tokens each, arriving (a) all at once and (b) staggered,
+   one new request every 2 engine steps (step-based so the counts are deterministic).
+2. **Control**: the same 24 questions with no shared prefix, to show the cost when nothing hits.
+Metrics: prompt tokens actually computed, hit tokens and hit rate, steps, wall time, time to first
+token (mean and p90, ms), and whether outputs match caching-off token for token.
