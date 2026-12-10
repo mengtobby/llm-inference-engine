@@ -1046,3 +1046,72 @@ Decision: `benchmarks/run_phase6.py` on the real model, caching off vs on, same 
 2. **Control**: the same 24 questions with no shared prefix, to show the cost when nothing hits.
 Metrics: prompt tokens actually computed, hit tokens and hit rate, steps, wall time, time to first
 token (mean and p90, ms), and whether outputs match caching-off token for token.
+
+# Phase 7: comparison, plots and the write-up
+
+The user delegated Phases 5–7 on 2026-12-09; these decisions are recorded for review.
+
+## D-047: What to compare against, and what can't run here
+Status: decided (delegated), pending review
+Date: 2026-12-09
+Phase: 7
+
+Context: The roadmap says "benchmarks vs HF/vLLM". This machine is a Windows laptop with no
+GPU, no WSL and no Docker. vLLM supports Linux only; its CPU backend must be built from source on
+Linux, and its real target is a CUDA GPU.
+
+Options:
+- A. Compare only against Hugging Face `transformers` (runs here) and document the vLLM run.
+- B. Rent a GPU now for vLLM. Needs the user's account and money (D-019): not done unattended.
+- C. Skip comparisons.
+
+Decision: A. Two baselines that run here, in the same process and run as minivllm:
+1. **HF one at a time**: `model.generate` per request (greedy, fp32, the library's default
+   attention), the way most people first run a model.
+2. **HF static batch**: all requests in one left-padded `generate` call: batching, but static
+   (Chapter 6): the batch runs until its longest answer is done.
+
+against **minivllm one at a time** (Phase 2 `generate`) and the **minivllm engine** (continuous
+batching, paged cache, batched decode attention). Same 24 chat questions as Phases 4–5, up to 256
+new tokens, stop at end-of-turn, same thread count, every system warmed up first; systems run in
+alternating order twice and the two times averaged (drift control, Chapter 8.10).
+
+Metrics: wall time, generated tokens, tokens per second, per-request latency (mean, p90), and
+**output agreement**: for each request, whether minivllm's greedy tokens equal HF's, and if not,
+where they first differ (both are fp32 greedy, but the two implementations add numbers in
+different orders, so a near-tie between two tokens can flip: Chapter 3).
+
+vLLM: `docs/gpu.md` gives the exact procedure (rent a GPU, start `vllm serve` and `minivllm.server`
+with the same model, run `minivllm.loadgen` against each at the same request rates, and
+`benchmarks/run_phase5.py --device cuda` for the kernel). The comparison is marked pending.
+
+Why: An honest, reproducible comparison beats an unrunnable one. HF is the standard reference
+implementation, so beating it shows the serving ideas, and matching its tokens shows correctness.
+Using `transformers` in `benchmarks/` (not `src/`) keeps the engine itself free of it (D-003 is
+unchanged for `src/`); it is already a dev dependency.
+
+## D-048: Plots
+Status: decided (delegated), pending review
+Date: 2026-12-09
+Phase: 7
+
+Decision: `matplotlib` in a new `bench` dependency group (never imported by `src/`).
+`benchmarks/make_plots.py` reads the saved `benchmarks/results/*.json` and writes PNGs to
+`benchmarks/results/plots/`, so plots can be redrawn without re-running anything. One chart per
+claim:
+1. Phase 7: tokens per second for the four systems (the headline).
+2. Phase 4: concurrent requests and memory, reserved vs on-demand allocation.
+3. Phase 5: decode-step time vs batch size, loop vs batched attention.
+4. Phase 6: prompt tokens computed and time to first token, prefix caching off vs on.
+
+Why: Results stay data first (JSON + Markdown tables, as in every phase); plots are a view of them.
+
+## D-049: The final write-up
+Status: decided (delegated), pending review
+Date: 2026-12-09
+Phase: 7
+
+Decision: `docs/phase7.md` (the comparison, like other phase reports), a **project report**
+`docs/report.md` (one document a reviewer can read in 15 minutes: what was built, the evidence,
+the numbers, the limits, what a GPU would add), the course's Chapter 11, and the README's results
+section rewritten around the final numbers and plots.
