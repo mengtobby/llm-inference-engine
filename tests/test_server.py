@@ -116,6 +116,7 @@ def test_main_invalid_arguments():
         ["--policy", "invalid"],
         ["--block-size", "0"],
         ["--allocation", "invalid"],
+        ["--attention", "bogus"],
     ):
         with pytest.raises(SystemExit) as exc:
             main(args)

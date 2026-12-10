@@ -1,4 +1,4 @@
-"""Flattened forward pass over a shared paged KV cache."""
+"""Paged forward pass with batched or in-place decode and gathered prompt history."""
 
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -7,10 +7,13 @@ import torch
 from torch import Tensor
 
 from minivllm.config import ModelConfig
+from minivllm.decode_attention import DecodeBatch, batched_decode_attention, make_decode_batch
 from minivllm.layers import apply_rope, gqa_attention, linear, rms_norm, swiglu_mlp
 from minivllm.model import embed, final_logits
 from minivllm.paged_cache import PagedKVCache
 from minivllm.weights import LayerWeights, ModelWeights
+
+ATTENTION_BACKENDS = ("loop", "batched", "triton")
 
 
 @dataclass(frozen=True)
@@ -68,6 +71,52 @@ def _validate(
         used.update(chunk.block_table)
 
 
+def _decode_plan(
+    chunks: Sequence[PagedChunk], cache: PagedKVCache, device: torch.device
+) -> tuple[Tensor | None, DecodeBatch | None]:
+    """Prepare decode tables and flattened row indices once for all layers."""
+    rows, decode = [], []
+    offset = 0
+    for chunk in chunks:
+        if len(chunk.token_ids) == 1:
+            rows.append(offset)
+            decode.append(chunk)
+        offset += len(chunk.token_ids)
+    if not rows:
+        return None, None
+    batch = make_decode_batch(
+        [c.block_table for c in decode], [c.start + 1 for c in decode], cache.block_size, device
+    )
+    return torch.tensor(rows, dtype=torch.long, device=device), batch
+
+
+def _loop_attention(
+    q: Tensor,
+    positions: Tensor,
+    cache: PagedKVCache,
+    index: int,
+    histories: Sequence[tuple[Tensor, Tensor] | None],
+    lengths: list[int],
+    attention: str,
+    out: Tensor,
+) -> None:
+    """Gather and attend to chunks not handled by the decode backend."""
+    offset = 0
+    for length, history in zip(lengths, histories, strict=True):
+        if attention == "loop" or length != 1:
+            assert history is not None
+            slots, key_positions = history
+            keys, values = cache.gather_unchecked(index, slots)
+            out[offset : offset + length] = gqa_attention(
+                q[offset : offset + length],
+                keys,
+                values,
+                positions[offset : offset + length],
+                key_positions,
+            )
+        offset += length
+
+
 def _attention(
     layer: LayerWeights,
     index: int,
@@ -77,8 +126,11 @@ def _attention(
     positions: Tensor,
     cache: PagedKVCache,
     new_slots: Tensor,
-    histories: Sequence[tuple[Tensor, Tensor]],
+    histories: Sequence[tuple[Tensor, Tensor] | None],
     lengths: list[int],
+    attention: str,
+    rows: Tensor | None,
+    batch: DecodeBatch | None,
 ) -> Tensor:
     count = x.shape[0]
     q = linear(x, layer.q_w, layer.q_b).view(count, config.num_heads, config.head_dim)
@@ -89,21 +141,41 @@ def _attention(
     # All writes can precede gathers because chunks never share blocks. Slots were derived
     # from tables checked in _validate, so the per-call checks are skipped (hot path).
     cache.write_unchecked(index, new_slots, k, v)
-    outputs = []
-    for qi, pos, (slots, key_positions) in zip(
-        q.split(lengths), positions.split(lengths), histories, strict=True
-    ):
-        keys, values = cache.gather_unchecked(index, slots)
-        outputs.append(gqa_attention(qi, keys, values, pos, key_positions))
-    return linear(torch.cat(outputs).reshape(count, -1), layer.o_w)
+    out = q.new_empty(q.shape)
+    if rows is not None and batch is not None:
+        if attention == "triton":
+            from minivllm.kernels.paged_attention import paged_attention_decode
+
+            out[rows] = paged_attention_decode(
+                q[rows],
+                cache.keys[index],
+                cache.values[index],
+                batch.block_tables,
+                batch.context_lens,
+                config.head_dim**-0.5,
+            )
+        else:
+            out[rows] = batched_decode_attention(
+                q[rows], cache.keys[index], cache.values[index], batch, config.head_dim**-0.5
+            )
+    if attention == "loop" or any(length != 1 for length in lengths):
+        _loop_attention(q, positions, cache, index, histories, lengths, attention, out)
+    return linear(out.reshape(count, -1), layer.o_w)
 
 
 def forward_paged(
-    weights: ModelWeights, config: ModelConfig, cache: PagedKVCache, chunks: Sequence[PagedChunk]
+    weights: ModelWeights,
+    config: ModelConfig,
+    cache: PagedKVCache,
+    chunks: Sequence[PagedChunk],
+    attention: str = "loop",
 ) -> Tensor:
-    """Attend to gathered history copies per layer and step; Phase 5 reads blocks in place."""
+    """Gather prompt history; decode gathers in a batch or reads blocks in a kernel."""
+    if attention not in ATTENTION_BACKENDS:
+        raise ValueError(f"unknown attention backend: {attention}")
     _validate(weights, config, cache, chunks)
     device = weights.embed.device
+    rows, batch = _decode_plan(chunks, cache, device) if attention != "loop" else (None, None)
     ids = torch.tensor([token for chunk in chunks for token in chunk.token_ids], device=device)
     lengths = [len(chunk.token_ids) for chunk in chunks]
     positions = torch.cat(
@@ -117,6 +189,8 @@ def forward_paged(
             cache.slots(c.block_table, 0, c.start + len(c.token_ids)),
             torch.arange(c.start + len(c.token_ids), device=device),
         )
+        if attention == "loop" or len(c.token_ids) != 1
+        else None
         for c in chunks
     ]
     with torch.inference_mode():
@@ -134,6 +208,9 @@ def forward_paged(
                 new_slots,
                 histories,
                 lengths,
+                attention,
+                rows,
+                batch,
             )
             x = h + swiglu_mlp(
                 rms_norm(h, layer.post_attn_norm, config.rms_norm_eps),

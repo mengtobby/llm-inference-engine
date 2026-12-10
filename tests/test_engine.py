@@ -16,6 +16,7 @@ def model(tmp_path_factory):
     return load_weights(path, config), config
 
 
+@pytest.mark.parametrize("attention", ["loop", "batched"])
 @pytest.mark.parametrize(
     "limits",
     [
@@ -28,9 +29,9 @@ def model(tmp_path_factory):
         SchedulerConfig(policy="static"),
     ],
 )
-def test_parity(model, limits):
+def test_parity(model, limits, attention):
     weights, config = model
-    engine = LLMEngine(weights, config, limits)
+    engine = LLMEngine(weights, config, limits, attention=attention)
     cases = [
         (tuple(range(1, n + 1)), out)
         for n, out in [(40, 12), (8, 6), (16, 3), (30, 8), (3, 4), (1, 1)]
@@ -46,6 +47,28 @@ def test_parity(model, limits):
     if limits.max_cache_tokens == 56:
         assert engine.stats().num_preemptions > 0
         assert engine.stats().recomputed_tokens > 0
+
+
+@pytest.mark.parametrize(
+    "limits",
+    [SchedulerConfig(), SchedulerConfig(max_num_seqs=6, max_cache_tokens=56, block_size=4)],
+)
+def test_triton_parity(model, limits):
+    weights, config = model
+    engine = LLMEngine(weights, config, limits, attention="triton")
+    cases = [(tuple(range(1, n + 1)), out) for n, out in [(40, 12), (8, 6), (16, 3), (30, 8)]]
+    expected = {}
+    for i, (prompt, count) in enumerate(cases):
+        engine.add_request(prompt, count, request_id=str(i))
+        expected[str(i)] = generate(weights, config, prompt, count).token_ids
+    assert drain(engine) == expected
+    if limits.max_cache_tokens == 56:
+        assert engine.stats().num_preemptions > 0
+
+
+def test_invalid_attention(model):
+    with pytest.raises(ValueError, match="attention"):
+        LLMEngine(*model, attention="bogus")
 
 
 def test_sampling_arrivals_and_stats(model):
