@@ -754,3 +754,135 @@ end-of-answer token, so declared length and real length differ as they do in pra
 2. Block size sweep (1, 8, 16, 64, 256) at 2,048 slots: throughput, mean running, wasted slots.
 3. Gather cost: one decode step with B requests (B = 1, 16) of 256 tokens of history, Phase 3
    contiguous `forward_batch` vs `forward_paged`.
+
+---
+
+# Phase 5: a paged-attention kernel
+
+On 2026-12-09 the user delegated the rest of the roadmap ("do the rest of the project with the
+same style writeup"): Phases 5, 6 and 7. Every entry from here on is `decided (delegated)`: made
+by Claude on the user's behalf, open to being overturned.
+
+## D-034: Where Phase 5 runs, and what can be proven without a GPU
+Status: decided (delegated), pending review
+Date: 2026-12-09
+Phase: 5
+
+Context: The roadmap's Phase 5 is a Triton paged-attention decode kernel, "profiled". Triton
+compiles kernels for NVIDIA (and AMD) GPUs. This machine has no GPU, and renting one needs the
+user's account and money (D-019).
+
+Options:
+- A. Wait for a GPU. Blocks Phases 5–7.
+- B. Write the kernel in Triton and prove it **correct** on the CPU with Triton's interpreter
+  (`TRITON_INTERPRET=1` runs the same kernel source with NumPy, one program at a time: exact
+  semantics, no speed). Measure its **speed** later with one command on a GPU. Also build a
+  vectorized PyTorch version of the same idea, which removes Phase 4's per-request loop and *can*
+  be measured on the CPU now.
+- C. Skip Triton; only the PyTorch version. Loses the GPU-kernel half of the roadmap.
+
+Decision: B. Dependencies: `triton` on Linux and `triton-windows` (a community build of the same
+compiler) on Windows, both `>= 3.3`. The kernel module turns on the interpreter only when no CUDA
+GPU is present and the user has not set `TRITON_INTERPRET` themselves.
+
+Why: Correctness is the part that needs care (index arithmetic, online softmax, masking), and the
+interpreter checks exactly that, in CI, on every push. Speed numbers from the interpreter are
+meaningless and will not be reported; GPU speed is a documented, pending measurement.
+
+Consequences: Phase 5's CPU results are about the PyTorch path and the profile. The Triton
+kernel's GPU speed is unmeasured until a GPU is rented (`benchmarks/run_phase5.py --device cuda`).
+
+## D-035: Scope: decode rows only, behind a switchable attention backend
+Status: decided (delegated), pending review
+Date: 2026-12-09
+Phase: 5
+
+Context: A step mixes single-token decode chunks (most rows, the memory-bound hot path) and
+multi-token prompt chunks (few per step, compute-bound). Phase 4 runs a Python loop over every
+chunk: gather its history, call attention.
+
+Options: one general kernel for any chunk length (a "varlen" FlashAttention-style prefill kernel
+over pages: much more complex), or a decode kernel for single-token chunks with prompt chunks kept
+on the Phase 4 path (what vLLM's original PagedAttention kernel did).
+
+Decision: decode only. `forward_paged(..., attention=...)` takes `"loop"` (Phase 4, every chunk
+in the per-request loop), `"batched"` (decode chunks through the vectorized PyTorch path, D-037)
+or `"triton"` (decode chunks through the kernel, D-036). In both new backends, multi-token chunks
+still use the loop. `LLMEngine(..., attention=...)` and the server's `--attention` flag select it;
+the default becomes `"batched"` (fastest correct option on a CPU). `"triton"` is meant for GPUs.
+
+Why: Decode dominates: in a typical step all but one or two chunks are single tokens, and Phase 3
+measured the per-request loop at half of a batch-16 decode step. A decode kernel attacks exactly
+that, with far less complexity than a general prefill kernel.
+
+## D-036: The Triton decode kernel
+Status: decided (delegated), pending review
+Date: 2026-12-09
+Phase: 5
+
+Decision: `minivllm.kernels.paged_attention.paged_attention_decode(q, key_cache, value_cache,
+block_tables, context_lens, scale)` for one layer: `q [N, H, d]` (one new token per sequence),
+caches `[num_blocks, block_size, Hkv, d]`, `block_tables [N, max_blocks]` int32 (padded),
+`context_lens [N]` int32; returns `[N, H, d]`.
+- Grid: one program per (sequence, KV head). Each program handles all `H / Hkv` query heads that
+  share that KV head (GQA), so each key/value block is read from memory once per group, not once
+  per query head.
+- It walks the sequence's block table, loading one block of keys and values at a time **straight
+  from the pool** (no gather copy), and combines blocks with the **online softmax**: keep a
+  running maximum `m`, running sum `l` and running output `acc`; for each block rescale the old
+  `l` and `acc` by `exp(m_old − m_new)`. This is the FlashAttention trick: softmax over a long row
+  without ever materialising the whole row.
+- Scores, softmax and accumulation in fp32. Slots beyond `context_len` are masked to `−inf`.
+- Constraints checked by the launcher (ValueError otherwise): `block_size` and `head_dim` powers
+  of two (Triton's `tl.arange` needs them); the group is padded to a power of two and masked.
+- Products are elementwise multiply-and-sum rather than `tl.dot`: `tl.dot` needs every dimension
+  ≥ 16 and decode has 1 query row; for a memory-bound kernel the arithmetic style matters less
+  than reading each byte once.
+
+## D-037: The batched PyTorch decode path
+Status: decided (delegated), pending review
+Date: 2026-12-09
+Phase: 5
+
+Decision: per layer, for all decode chunks at once: one `index_select` gathers every decode
+sequence's history into a padded `[N, L_max, Hkv, d]` tensor (padding points at slot 0 and is
+masked), queries are reshaped to `[N, Hkv, group, d]` (copy-free GQA, as in Phase 1), then one
+score einsum, a masked softmax and one output einsum. The slot-index and mask tensors are built
+once per forward pass, not per layer.
+
+Why: It replaces `N` small gathers and `N` attention calls per layer with one of each: the
+Python-overhead problem Phase 3 measured. It still copies (a padded gather); only a kernel avoids
+that. Padding wastes some work when context lengths differ a lot; the benchmark shows the net.
+
+## D-038: Phase 5 tests
+Status: decided (delegated), pending review
+Date: 2026-12-09
+Phase: 5
+
+Decision: the reference is Phase 4's per-request path (gather + Phase 1 `gqa_attention`), already
+proven against Phase 3, 2, 1 and Hugging Face.
+1. Batched path and Triton kernel (interpreter) vs the reference on random inputs: GQA group
+   sizes 1, 2 and 7 (Qwen's), block sizes 1, 4 and 16, context lengths 1, exactly one full block,
+   a partial last block and many blocks, shuffled block tables; tolerance 1e-5.
+2. Launcher validation errors (non-power-of-two sizes, shape and dtype mismatches).
+3. `forward_paged` with each backend = the loop backend on mixed batches (prompt chunks + decode
+   rows), and the engine with each backend = Phase 2 `generate`, including under preemption.
+4. Real model (`model` mark): the five standard prompts through the engine with `batched` and
+   with `triton` (interpreter) = Phase 2 greedy.
+5. Two deliberate mutations, run once by hand and recorded: skipping the online-softmax rescale,
+   and ignoring the block table (reading block `i` instead of `table[i]`). Both must fail tests 1.
+
+## D-039: Phase 5 benchmark and profile
+Status: decided (delegated), pending review
+Date: 2026-12-09
+Phase: 5
+
+Decision: `benchmarks/run_phase5.py`:
+1. Decode-step time for B = 1, 4, 8, 16 requests with 256 tokens of history: `loop` vs `batched`
+   (and `triton` when on a GPU), timed in alternating pairs (Phase 4's method).
+2. End to end: Phase 4's 24-question chat workload, `loop` vs `batched`, in the same run;
+   deterministic counts plus within-run time ratio.
+3. Profile: `torch.profiler` over one batch-16 decode step per backend; the top operators by
+   self time and the number of operator calls, saved as a table: the "profile shows where time
+   goes" deliverable.
+On a GPU the same script adds the `triton` backend and records CUDA time.

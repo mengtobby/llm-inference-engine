@@ -12,6 +12,11 @@ dependencies = [
     "fastapi>=0.115",
     "uvicorn>=0.32",
     "httpx>=0.27",
+    # D-034: the Phase 5 kernel. On a machine without a CUDA GPU it runs in Triton's interpreter
+    # (NumPy), which proves correctness but not speed.
+    "triton>=3.3; sys_platform == 'linux'",
+    "triton-windows>=3.3; sys_platform == 'win32'",
+    "numpy>=1.26",
 ]
 
 [dependency-groups]
