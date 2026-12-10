@@ -196,3 +196,29 @@ def test_prefix_caching_two_waves(model, attention, pool, sampling):
         elif pool == 256:
             assert totals[-1] == 2 * len(prompts) * (len(prompts[0]) + 2)
     assert totals[1] < totals[0]
+
+
+@pytest.mark.parametrize("sampling", [False, True])
+def test_prefix_caching_parity_during_preemption(model, sampling):
+    weights, config = model
+    limits = SchedulerConfig(
+        max_num_seqs=6, max_cache_tokens=56, block_size=4, enable_prefix_caching=True
+    )
+    engine = LLMEngine(weights, config, limits)
+    params = (
+        SamplingParams(temperature=0.8, top_k=20, top_p=0.9)
+        if sampling
+        else SamplingParams(temperature=0)
+    )
+    cases = [(tuple(range(1, n + 1)), out) for n, out in [(40, 12), (8, 6), (16, 3), (30, 8)]]
+    expected = {
+        str(i): generate(weights, config, prompt, count, params, seed=i).token_ids
+        for i, (prompt, count) in enumerate(cases)
+    }
+    for _ in range(2):
+        for i, (prompt, count) in enumerate(cases):
+            engine.add_request(prompt, count, params, seed=i, request_id=str(i))
+        assert drain(engine) == expected
+    assert engine.stats().num_preemptions > 0
+    assert engine.stats().recomputed_tokens > 0
+    assert engine.stats().prefix_hit_tokens > 0

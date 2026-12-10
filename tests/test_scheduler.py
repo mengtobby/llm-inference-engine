@@ -251,7 +251,7 @@ def test_prefix_scheduler_random_accounting(policy, size):
         SchedulerConfig(
             max_num_seqs=3,
             max_num_batched_tokens=6,
-            max_cache_tokens=16 * size,
+            max_cache_tokens=max(12, 4 * size),
             block_size=size,
             policy=policy,
             enable_prefix_caching=True,
@@ -260,7 +260,7 @@ def test_prefix_scheduler_random_accounting(policy, size):
     outputs = {}
     for i in range(12):
         prompt = [1, 2, 3, 4] + [rng.randrange(10, 20) for _ in range(2)]
-        scheduler.add(str(i), len(prompt), 3, prompt)
+        scheduler.add(str(i), len(prompt), 6, prompt)
         outputs[str(i)] = 0
     for _ in range(1000):
         if not scheduler.has_work():
@@ -278,12 +278,14 @@ def test_prefix_scheduler_random_accounting(policy, size):
         for chunk in chunks:
             if chunk.samples:
                 outputs[chunk.request_id] += 1
-                if outputs[chunk.request_id] == 3:
+                if outputs[chunk.request_id] == 6:
                     scheduler.finish(chunk.request_id)
                 else:
                     scheduler.append_token(chunk.request_id, rng.randrange(20, 30))
     assert not scheduler.has_work()
-    assert set(outputs.values()) == {3}
+    assert set(outputs.values()) == {6}
+    assert scheduler.num_preemptions > 0
+    assert scheduler.recomputed_tokens > 0
     assert scheduler._allocator.num_used == 0
 
 
@@ -300,3 +302,20 @@ def test_prefix_validation():
     scheduler.schedule()
     with pytest.raises(ValueError):
         scheduler.append_token("a")
+
+
+def test_prefix_preemption_readmits_registered_blocks():
+    scheduler = Scheduler(SchedulerConfig(2, 4, 6, block_size=2, enable_prefix_caching=True))
+    scheduler.add("older", 2, 5, [10, 11])
+    scheduler.add("younger", 4, 1, [20, 21, 22, 23])
+    scheduler.schedule()
+    assert scheduler.schedule() == (ScheduledChunk("younger", 2, 2, True),)
+    old_blocks = scheduler.block_table("younger")
+    scheduler.append_token("older", 12)
+    assert scheduler.schedule() == (ScheduledChunk("older", 2, 1, True),)
+    assert scheduler.num_preemptions == 1
+    assert scheduler.recomputed_tokens == 4
+    scheduler.finish("older")
+    assert scheduler.schedule() == (ScheduledChunk("younger", 2, 2, True),)
+    assert scheduler.block_table("younger")[0] == old_blocks[0]
+    assert scheduler._allocator.refcount(old_blocks[0]) == 1
