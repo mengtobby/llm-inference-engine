@@ -27,6 +27,8 @@ dev = [
     # Test-only reference oracle (D-003). Never imported from src/.
     "transformers>=4.46",
 ]
+# D-048: charts drawn from saved benchmark results. Never imported from src/.
+bench = ["matplotlib>=3.8"]
 
 [build-system]
 requires = ["hatchling"]
