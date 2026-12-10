@@ -32,28 +32,29 @@ def _paged_decode_kernel(
     table_ptr,
     lens_ptr,
     out_ptr,
-    qs0: tl.constexpr,
-    qs1: tl.constexpr,
-    qs2: tl.constexpr,
-    ks0: tl.constexpr,
-    ks1: tl.constexpr,
-    ks2: tl.constexpr,
-    ks3: tl.constexpr,
-    vs0: tl.constexpr,
-    vs1: tl.constexpr,
-    vs2: tl.constexpr,
-    vs3: tl.constexpr,
-    ts0: tl.constexpr,
-    ts1: tl.constexpr,
-    ls0: tl.constexpr,
-    os0: tl.constexpr,
-    os1: tl.constexpr,
-    os2: tl.constexpr,
+    # Runtime strides avoid recompiling as block-table widths grow during serving.
+    qs0,
+    qs1,
+    qs2,
+    ks0,
+    ks1,
+    ks2,
+    ks3,
+    vs0,
+    vs1,
+    vs2,
+    vs3,
+    ts0,
+    ts1,
+    ls0,
+    os0,
+    os1,
+    os2,
     group: tl.constexpr,
     group_pad: tl.constexpr,
     head_dim: tl.constexpr,
     block_size: tl.constexpr,
-    scale: tl.constexpr,
+    scale,
 ):
     seq = tl.program_id(0)
     kvh = tl.program_id(1)
@@ -109,8 +110,10 @@ def paged_attention_decode(
     block_tables: Tensor,
     context_lens: Tensor,
     scale: float,
+    *,
+    validate: bool = True,
 ) -> Tensor:
-    """Attend in place; callers guarantee 1 <= lengths <= table width * block size."""
+    """Attend in place, checking indices unless the caller already validated them."""
     tensors = (q, key_cache, value_cache, block_tables, context_lens)
     if any(not isinstance(t, Tensor) for t in tensors):
         raise ValueError("all inputs must be tensors")
@@ -135,6 +138,14 @@ def paged_attention_decode(
         or context_lens.dtype != torch.int32
     ):
         raise ValueError("block tables and context lengths must be int32 with matching rows")
+    if validate:
+        if (
+            context_lens.min().item() < 1
+            or context_lens.max().item() > block_tables.shape[1] * size
+        ):
+            raise ValueError("context lengths must fit the block tables")
+        if block_tables.min().item() < 0 or block_tables.max().item() >= blocks:
+            raise ValueError("block ids must be within the cache")
     out = torch.empty_like(q)
     group = heads // kv_heads
     _paged_decode_kernel[(n, kv_heads)](

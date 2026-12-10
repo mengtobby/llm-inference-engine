@@ -134,3 +134,12 @@ def test_invalid_attention(model):
     pool = allocate_paged_cache(config, 4, 4)
     with pytest.raises(ValueError, match="attention"):
         forward_paged(weights, config, pool, [PagedChunk((1,), 0, (0,), True)], attention="bad")
+
+
+def test_triton_shape_rejected_before_write(model):
+    weights, config = model
+    pool = allocate_paged_cache(config, 4, 12)
+    before = pool.keys.clone(), pool.values.clone()
+    with pytest.raises(ValueError, match="power-of-two"):
+        forward_paged(weights, config, pool, [PagedChunk((1,), 0, (0,), True)], "triton")
+    assert torch.equal(pool.keys, before[0]) and torch.equal(pool.values, before[1])
