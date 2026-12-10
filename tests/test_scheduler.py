@@ -224,3 +224,79 @@ def test_preemption_requeues_first_and_defers_admission():
     # The evicted request precedes c and can be admitted on the following step.
     s.finish("a")
     assert s.schedule() == (ScheduledChunk("b", 0, 4, True),)
+
+
+def test_prefix_cache_delays_registration_and_reuses_blocks():
+    scheduler = Scheduler(
+        SchedulerConfig(block_size=2, max_cache_tokens=32, enable_prefix_caching=True)
+    )
+    scheduler.add("a", 4, 2, [1, 2, 3, 4])
+    scheduler.add("b", 4, 2, [1, 2, 3, 4])
+    chunks = scheduler.schedule()
+    assert [c.start for c in chunks] == [0, 0]
+    scheduler.finish("a")
+    scheduler.finish("b")
+    scheduler.add("c", 4, 2, [1, 2, 3, 4])
+    assert scheduler.schedule()[0].start == 2
+    assert scheduler.cached_tokens("c") == 2
+
+
+@pytest.mark.parametrize("policy", ["static", "continuous"])
+@pytest.mark.parametrize("size", [1, 2, 4])
+def test_prefix_scheduler_random_accounting(policy, size):
+    import random
+
+    rng = random.Random(42)
+    scheduler = Scheduler(
+        SchedulerConfig(
+            max_num_seqs=3,
+            max_num_batched_tokens=6,
+            max_cache_tokens=16 * size,
+            block_size=size,
+            policy=policy,
+            enable_prefix_caching=True,
+        )
+    )
+    outputs = {}
+    for i in range(12):
+        prompt = [1, 2, 3, 4] + [rng.randrange(10, 20) for _ in range(2)]
+        scheduler.add(str(i), len(prompt), 3, prompt)
+        outputs[str(i)] = 0
+    for _ in range(1000):
+        if not scheduler.has_work():
+            break
+        chunks = scheduler.schedule()
+        allocator = scheduler._allocator
+        assert allocator.num_used + allocator.num_free == allocator.num_blocks
+        assert sum(c.num_tokens for c in chunks) <= 6
+        for chunk in chunks:
+            table = scheduler.block_table(chunk.request_id)
+            for block in table[
+                chunk.start // size : (chunk.start + chunk.num_tokens - 1) // size + 1
+            ]:
+                assert allocator.refcount(block) == 1
+        for chunk in chunks:
+            if chunk.samples:
+                outputs[chunk.request_id] += 1
+                if outputs[chunk.request_id] == 3:
+                    scheduler.finish(chunk.request_id)
+                else:
+                    scheduler.append_token(chunk.request_id, rng.randrange(20, 30))
+    assert not scheduler.has_work()
+    assert set(outputs.values()) == {3}
+    assert scheduler._allocator.num_used == 0
+
+
+def test_prefix_validation():
+    with pytest.raises(ValueError):
+        SchedulerConfig(enable_prefix_caching=1)
+    with pytest.raises(ValueError):
+        SchedulerConfig(enable_prefix_caching=True, allocation="reserve")
+    scheduler = Scheduler(SchedulerConfig(enable_prefix_caching=True))
+    for ids in (None, [1], [1, -1], [True, 2]):
+        with pytest.raises(ValueError):
+            scheduler.add("a", 2, 2, ids)
+    scheduler.add("a", 2, 2, [1, 2])
+    scheduler.schedule()
+    with pytest.raises(ValueError):
+        scheduler.append_token("a")

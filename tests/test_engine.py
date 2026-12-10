@@ -161,3 +161,38 @@ def test_seeded_sampling_survives_preemption(model):
 def test_triton_shape_rejected_at_construction(model):
     with pytest.raises(ValueError, match="power-of-two"):
         LLMEngine(*model, SchedulerConfig(max_cache_tokens=48, block_size=12), attention="triton")
+
+
+@pytest.mark.parametrize("attention", ["loop", "batched"])
+@pytest.mark.parametrize("pool", [56, 256])
+@pytest.mark.parametrize("sampling", [False, True])
+def test_prefix_caching_two_waves(model, attention, pool, sampling):
+    weights, config = model
+    params = (
+        SamplingParams(temperature=0.8, top_k=20) if sampling else SamplingParams(temperature=0)
+    )
+    prompts = [tuple(range(20)) + (i, i + 1) for i in (30, 40, 30)]
+    totals = []
+    for enabled in (False, True):
+        limits = SchedulerConfig(
+            max_num_seqs=6, max_cache_tokens=pool, block_size=4, enable_prefix_caching=enabled
+        )
+        engine = LLMEngine(weights, config, limits, attention=attention)
+        for wave in range(2):
+            for i, prompt in enumerate(prompts):
+                engine.add_request(prompt, 3, params, seed=i, request_id=str(i))
+            found = {}
+            while engine.has_unfinished():
+                for output in engine.step():
+                    found.setdefault(output.request_id, []).extend(output.new_token_ids)
+                    if enabled and wave == 1:
+                        assert output.num_cached_tokens > 0
+            for i, prompt in enumerate(prompts):
+                expected = generate(weights, config, prompt, 3, params, seed=i).token_ids
+                assert tuple(found[str(i)]) == expected
+        totals.append(engine.stats().computed_tokens)
+        if enabled:
+            assert engine.stats().prefix_hit_tokens > 0
+        elif pool == 256:
+            assert totals[-1] == 2 * len(prompts) * (len(prompts[0]) + 2)
+    assert totals[1] < totals[0]
