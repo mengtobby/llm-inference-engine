@@ -29,6 +29,7 @@ class RequestOutput:
     finish_reason: str | None
     num_prompt_tokens: int
     num_output_tokens: int
+    num_cached_tokens: int = 0
 
 
 @dataclass(frozen=True)
@@ -44,6 +45,9 @@ class EngineStats:
     allocated_cache_tokens: int
     num_preemptions: int
     recomputed_tokens: int
+    prefix_hit_tokens: int = 0
+    prefix_query_tokens: int = 0
+    computed_tokens: int = 0
 
 
 @dataclass
@@ -94,6 +98,7 @@ class LLMEngine:
         self._scheduler = Scheduler(scheduler_config)
         self._requests: dict[str, _Request] = {}
         self._steps = 0
+        self._computed_tokens = 0
 
     def validate(
         self,
@@ -137,7 +142,7 @@ class LLMEngine:
             raise ValueError("duplicate request_id")
         generator = make_generator(seed, self.weights.embed.device)
         request = _Request(tuple(prompt_ids), max_new_tokens, params, generator, ignore_eos)
-        self._scheduler.add(request_id, len(prompt_ids), max_new_tokens)
+        self._scheduler.add(request_id, len(prompt_ids), max_new_tokens, prompt_ids)
         self._requests[request_id] = request
         return request_id
 
@@ -152,6 +157,7 @@ class LLMEngine:
             reason,
             len(request.prompt),
             len(request.generated),
+            self._scheduler.cached_tokens(request_id),
         )
 
     def abort_request(self, request_id: str) -> RequestOutput | None:
@@ -184,7 +190,7 @@ class LLMEngine:
             reason = "length"
         output = self._output(request_id, (token,), reason)
         if reason is None:
-            self._scheduler.append_token(request_id)
+            self._scheduler.append_token(request_id, token)
         else:
             self._scheduler.finish(request_id)
             del self._requests[request_id]
@@ -198,6 +204,7 @@ class LLMEngine:
         logits = forward_paged(
             self.weights, self.config, self.cache, [self._chunk(c) for c in chunks], self.attention
         )
+        self._computed_tokens += sum(chunk.num_tokens for chunk in chunks)
         outputs = []
         row = 0
         for chunk in chunks:
@@ -225,6 +232,9 @@ class LLMEngine:
             self._scheduler.allocated_tokens,
             self._scheduler.num_preemptions,
             self._scheduler.recomputed_tokens,
+            self._scheduler.prefix_hit_tokens,
+            self._scheduler.prefix_query_tokens,
+            self._computed_tokens,
         )
 
 

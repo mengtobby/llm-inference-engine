@@ -239,3 +239,11 @@ def test_stop_token_text_is_not_shown(model, tmp_path_factory):
         lines = client.post("/v1/completions", json={**body, "stream": True}).text.splitlines()
         chunks = [json.loads(line[6:]) for line in lines if line.startswith("data: {")]
         assert "".join(c["choices"][0]["text"] for c in chunks) == tokenizer.decode(tokens[:1])
+
+
+def test_usage_reports_cached_tokens(model):
+    with TestClient(create_app(LLMEngine(*model))) as client:
+        usage = client.post("/v1/completions", json={"prompt": [1, 2], "max_tokens": 1}).json()[
+            "usage"
+        ]
+        assert usage["prompt_tokens_details"] == {"cached_tokens": 0}

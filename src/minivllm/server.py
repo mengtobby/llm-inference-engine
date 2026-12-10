@@ -225,6 +225,7 @@ def _usage(output: RequestOutput) -> dict:
     """OpenAI-style token counts."""
     return {
         "prompt_tokens": output.num_prompt_tokens,
+        "prompt_tokens_details": {"cached_tokens": output.num_cached_tokens},
         "completion_tokens": output.num_output_tokens,
         "total_tokens": output.num_prompt_tokens + output.num_output_tokens,
     }
@@ -352,6 +353,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--policy", default="continuous")
     parser.add_argument("--block-size", type=int, default=16)
     parser.add_argument("--allocation", default="on_demand")
+    parser.add_argument("--enable-prefix-caching", action="store_true")
     parser.add_argument("--attention", default="batched", choices=ATTENTION_BACKENDS)
     args = parser.parse_args(argv)
     try:
@@ -362,6 +364,7 @@ def main(argv: list[str] | None = None) -> int:
             args.policy,
             block_size=args.block_size,
             allocation=args.allocation,
+            enable_prefix_caching=args.enable_prefix_caching,
         )
         if not 1 <= args.port <= 65535 or (args.threads is not None and args.threads < 1):
             raise ValueError("port must be 1..65535 and threads must be positive")

@@ -143,3 +143,31 @@ def test_triton_shape_rejected_before_write(model):
     with pytest.raises(ValueError, match="power-of-two"):
         forward_paged(weights, config, pool, [PagedChunk((1,), 0, (0,), True)], "triton")
     assert torch.equal(pool.keys, before[0]) and torch.equal(pool.values, before[1])
+
+
+def test_shared_read_only_prefix(model):
+    weights, config = model
+    pool = allocate_paged_cache(config, 5, 4)
+    forward_paged(weights, config, pool, [PagedChunk((1, 2, 3, 4), 0, (0,), False)])
+    pool.keys[:, 3].copy_(pool.keys[:, 0])
+    pool.values[:, 3].copy_(pool.values[:, 0])
+    shared = forward_paged(
+        weights,
+        config,
+        pool,
+        [PagedChunk((5,), 4, (0, 1), True), PagedChunk((6,), 4, (0, 2), True)],
+    )
+    copied = forward_paged(
+        weights,
+        config,
+        pool,
+        [PagedChunk((5,), 4, (0, 1), True), PagedChunk((6,), 4, (3, 4), True)],
+    )
+    torch.testing.assert_close(shared, copied)
+    with pytest.raises(ValueError, match="chunks must not share written blocks"):
+        forward_paged(
+            weights,
+            config,
+            pool,
+            [PagedChunk((5,), 4, (0, 1), True), PagedChunk((6,), 4, (0, 1), True)],
+        )
