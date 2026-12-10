@@ -9,6 +9,7 @@ from tiny_model import make_tiny_model_dir
 from minivllm.config import load_config
 from minivllm.engine import LLMEngine
 from minivllm.generation import generate
+from minivllm.scheduler import SchedulerConfig
 from minivllm.server import create_app
 from minivllm.weights import load_weights
 
@@ -247,3 +248,14 @@ def test_usage_reports_cached_tokens(model):
             "usage"
         ]
         assert usage["prompt_tokens_details"] == {"cached_tokens": 0}
+
+
+def test_usage_reports_prefix_cache_hits(model):
+    limits = SchedulerConfig(block_size=4, enable_prefix_caching=True)
+    body = {"prompt": list(range(1, 14)), "max_tokens": 2}
+    with TestClient(create_app(LLMEngine(*model, limits))) as client:
+        first = client.post("/v1/completions", json=body).json()["usage"]
+        second = client.post("/v1/completions", json=body).json()["usage"]
+    assert first["prompt_tokens_details"] == {"cached_tokens": 0}
+    # 13 prompt tokens: the 3 full blocks before the last token are reused.
+    assert second["prompt_tokens_details"] == {"cached_tokens": 12}

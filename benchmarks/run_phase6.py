@@ -73,16 +73,21 @@ def main(argv: list[str] | None = None) -> int:
         for q in CHAT_QUESTIONS
     ]
     control = [tokenizer.encode(format_chat([("user", q)])) for q in CHAT_QUESTIONS]
-    limits = SchedulerConfig(16, 512, 8192, block_size=16)
+    limits = SchedulerConfig(
+        settings["max_num_seqs"],
+        settings["max_num_batched_tokens"],
+        settings["max_cache_tokens"],
+        block_size=settings["block_size"],
+    )
     scenarios = {}
     for name, prompts, interval in (
         ("Shared system prompt", shared, 0),
-        ("Shared system prompt, staggered", shared, 2),
+        ("Shared system prompt, staggered", shared, settings["stagger"]),
         ("Control", control, 0),
     ):
         logging.info("Measuring %s", name)
         scenarios[name] = bench_prefix_caching(
-            weights, config, prompts, 64, stop_ids, limits, interval
+            weights, config, prompts, settings["max_new_tokens"], stop_ids, limits, interval
         )
     result = {
         "machine": machine_info(),

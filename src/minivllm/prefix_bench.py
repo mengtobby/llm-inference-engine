@@ -12,7 +12,20 @@ from minivllm.scheduler import SchedulerConfig
 from minivllm.weights import ModelWeights
 
 
-def _run(weights, config, prompts, count, stop_ids, limits, interval):
+def _run(
+    weights: ModelWeights,
+    config: ModelConfig,
+    prompts: Sequence[Sequence[int]],
+    count: int,
+    stop_ids: Collection[int],
+    limits: SchedulerConfig,
+    interval: int,
+) -> tuple[float, list[float], tuple[int, int, int, int, dict[str, list[int]]]]:
+    """Serve the workload once, adding request i before step i * interval (0: all at once).
+
+    Arrivals are counted in engine steps, not seconds, so the schedule (and therefore every
+    count) is identical across runs even though wall time drifts.
+    """
     engine = LLMEngine(weights, config, limits, stop_ids)
     outputs = {str(i): [] for i in range(len(prompts))}
     added, first = {}, {}
@@ -75,7 +88,8 @@ def bench_prefix_caching(
     rows = []
     for flag in (False, True):
         first, second = runs[flag]
-        assert first[2] == second[2], "benchmark runs must have deterministic counts and outputs"
+        if first[2] != second[2]:
+            raise RuntimeError("repeated runs differ: counts and outputs must be deterministic")
         computed, hits, queries, steps, outputs = first[2]
         wall = (first[0] + second[0]) / 2
         ttft = first[1] + second[1]
