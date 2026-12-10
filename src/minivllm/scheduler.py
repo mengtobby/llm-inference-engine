@@ -1,9 +1,11 @@
 """Pure bookkeeping for continuous and static request batches."""
 
 from collections import deque
-from dataclasses import dataclass
+from collections.abc import Sequence
+from dataclasses import dataclass, field
 
 from minivllm.block_manager import BlockAllocator, blocks_needed
+from minivllm.prefix_cache import GENESIS, PrefixCachingAllocator, block_hashes
 
 
 @dataclass(frozen=True)
@@ -16,6 +18,7 @@ class SchedulerConfig:
     policy: str = "continuous"
     block_size: int = 16
     allocation: str = "on_demand"
+    enable_prefix_caching: bool = False
 
     def __post_init__(self) -> None:
         for name in ("max_num_seqs", "max_num_batched_tokens", "max_cache_tokens", "block_size"):
@@ -29,6 +32,10 @@ class SchedulerConfig:
 
         if self.allocation not in ("on_demand", "reserve"):
             raise ValueError("allocation must be on_demand or reserve")
+        if type(self.enable_prefix_caching) is not bool:
+            raise ValueError("enable_prefix_caching must be a bool")
+        if self.enable_prefix_caching and self.allocation != "on_demand":
+            raise ValueError("prefix caching requires on_demand allocation")
         if self.max_cache_tokens % self.block_size:
             raise ValueError("max_cache_tokens must be a multiple of block_size")
 
@@ -54,6 +61,10 @@ class _Request:
     prompt_len: int
     max_new_tokens: int
     known: int
+    tokens: list[int] = field(default_factory=list)
+    registered: int = 0
+    last_digest: bytes = GENESIS
+    first_hit: int | None = None
     computed: int = 0
     block_table: tuple[int, ...] = ()
 
@@ -71,11 +82,23 @@ class Scheduler:
         self._requests: dict[str, _Request] = {}
         self._waiting: deque[str] = deque()
         self._running: dict[str, None] = {}
-        self._allocator = BlockAllocator(config.num_blocks)
+        self._allocator = (
+            PrefixCachingAllocator(config.num_blocks)
+            if config.enable_prefix_caching
+            else BlockAllocator(config.num_blocks)
+        )
+        self.prefix_hit_tokens = 0
+        self.prefix_query_tokens = 0
         self.num_preemptions = 0
         self.recomputed_tokens = 0
 
-    def add(self, request_id: str, prompt_len: int, max_new_tokens: int) -> None:
+    def add(
+        self,
+        request_id: str,
+        prompt_len: int,
+        max_new_tokens: int,
+        prompt_ids: Sequence[int] | None = None,
+    ) -> None:
         """Queue a request at the back of the waiting line; reject one that could never fit."""
         if not isinstance(request_id, str):
             raise ValueError("request_id must be a string")
@@ -85,7 +108,13 @@ class Scheduler:
             raise ValueError("prompt_len must be a positive integer")
         if type(max_new_tokens) is not int or max_new_tokens < 1:
             raise ValueError("max_new_tokens must be a positive integer")
-        request = _Request(prompt_len, max_new_tokens, prompt_len)
+        if self.config.enable_prefix_caching and (
+            not isinstance(prompt_ids, Sequence)
+            or len(prompt_ids) != prompt_len
+            or any(type(t) is not int or not 0 <= t < 2**63 for t in prompt_ids)
+        ):
+            raise ValueError("prompt_ids must contain prompt_len non-negative integer token ids")
+        request = _Request(prompt_len, max_new_tokens, prompt_len, list(prompt_ids or ()))
         if blocks_needed(request.reserved, self.config.block_size) > self.config.num_blocks:
             raise ValueError("request exceeds max_cache_tokens")
         self._requests[request_id] = request
@@ -109,10 +138,52 @@ class Scheduler:
         request.block_table += blocks
         return True
 
+    def _register(self, request: _Request) -> None:
+        if not self.config.enable_prefix_caching:
+            return
+        assert isinstance(self._allocator, PrefixCachingAllocator)
+        size = self.config.block_size
+        while request.registered < request.computed // size:
+            i = request.registered
+            digest = block_hashes(
+                request.tokens[i * size : (i + 1) * size], size, request.last_digest
+            )[0]
+            self._allocator.register(request.block_table[i], digest)
+            request.registered += 1
+            request.last_digest = digest
+
+    def _admit_cached(self, request: _Request, budget: int) -> bool:
+        assert isinstance(self._allocator, PrefixCachingAllocator)
+        size = self.config.block_size
+        # Leave the last known token to compute logits; written blocks are private.
+        n = (request.known - 1) // size
+        digests = block_hashes(request.tokens[: n * size], size)
+        hits = self._allocator.lookup(digests)
+        hit_tokens = len(hits) * size
+        count = min(request.known - hit_tokens, budget)
+        new = blocks_needed(hit_tokens + count, size) - len(hits)
+        if new + self._allocator.revive_cost(hits) > self._allocator.num_free:
+            return False
+        self._allocator.acquire(hits)
+        blocks = self._allocator.allocate(new)
+        assert blocks is not None
+        request.block_table = hits + blocks
+        request.computed = hit_tokens
+        request.registered = len(hits)
+        request.last_digest = digests[len(hits) - 1] if hits else GENESIS
+        self.prefix_hit_tokens += hit_tokens
+        self.prefix_query_tokens += request.known
+        if request.first_hit is None:
+            request.first_hit = hit_tokens
+        return True
+
     def _preempt(self, request_id: str) -> None:
         """Evict the youngest request, preserving its tokens for recomputation."""
         request = self._requests[request_id]
+        self._register(request)
         self._allocator.free(request.block_table)
+        request.registered = 0
+        request.last_digest = GENESIS
         self.recomputed_tokens += request.computed
         request.computed = 0
         request.block_table = ()
@@ -122,6 +193,9 @@ class Scheduler:
 
     def schedule(self) -> tuple[ScheduledChunk, ...]:
         """Serve oldest first; evict younger work so the oldest can always finish."""
+        # Computed advances before the forward pass writes K/V; wait until the next step.
+        for request_id in self._running:
+            self._register(self._requests[request_id])
         budget = self.config.max_num_batched_tokens
         chunks: list[ScheduledChunk] = []
         preempted = False
@@ -157,7 +231,10 @@ class Scheduler:
             ):
                 break
             count = min(request.known - request.computed, budget)
-            if not self._grow(request, count):
+            if self.config.enable_prefix_caching:
+                if not self._admit_cached(request, budget):
+                    break
+            elif not self._grow(request, count):
                 break
             self._waiting.popleft()
             self._running[request_id] = None
@@ -167,7 +244,7 @@ class Scheduler:
                 budget -= chunk.num_tokens
         return tuple(chunks)
 
-    def append_token(self, request_id: str) -> None:
+    def append_token(self, request_id: str, token_id: int | None = None) -> None:
         """Record a sampled token: it becomes the request's one input token next step."""
         if request_id not in self._running:
             raise ValueError("request is not running")
@@ -176,6 +253,12 @@ class Scheduler:
             raise ValueError("request has uncomputed tokens")
         if request.known >= request.reserved:
             raise ValueError("request would exceed its reservation")
+        if self.config.enable_prefix_caching and (
+            type(token_id) is not int or not 0 <= token_id < 2**63
+        ):
+            raise ValueError("token_id must be a non-negative integer")
+        if token_id is not None:
+            request.tokens.append(token_id)
         request.known += 1
 
     def finish(self, request_id: str) -> None:
@@ -183,6 +266,7 @@ class Scheduler:
         request = self._requests.pop(request_id)
         if request_id in self._running:
             del self._running[request_id]
+            self._register(request)
             self._allocator.free(request.block_table)
         else:
             self._waiting.remove(request_id)
@@ -224,6 +308,12 @@ class Scheduler:
         if request_id not in self._requests:
             raise ValueError("unknown request_id")
         return self._requests[request_id].block_table
+
+    def cached_tokens(self, request_id: str) -> int:
+        """Return the stable first-admission hit count."""
+        if request_id not in self._requests:
+            raise ValueError("unknown request_id")
+        return self._requests[request_id].first_hit or 0
 
     def has_work(self) -> bool:
         """Whether any request is waiting or running."""

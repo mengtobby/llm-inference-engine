@@ -63,6 +63,7 @@ def _validate(
     if cache.keys.shape != cache.values.shape:
         raise ValueError("cache buffers must have matching shapes")
     used: set[int] = set()
+    written: set[int] = set()
     for chunk in chunks:
         if not chunk.token_ids or any(
             type(token) is not int or not 0 <= token < config.vocab_size
@@ -83,9 +84,14 @@ def _validate(
             raise ValueError("block table must contain valid integer block ids")
         if len(set(chunk.block_table)) != len(chunk.block_table):
             raise ValueError("block table entries must be unique")
-        if used.intersection(chunk.block_table):
-            raise ValueError("chunks must not share blocks")
-        used.update(chunk.block_table)
+        table = set(chunk.block_table)
+        writes = set(
+            chunk.block_table[chunk.start // cache.block_size : (end - 1) // cache.block_size + 1]
+        )
+        if written.intersection(table) or used.intersection(writes):
+            raise ValueError("chunks must not share written blocks")
+        used.update(table)
+        written.update(writes)
 
 
 def _decode_plan(
@@ -155,7 +161,7 @@ def _attention(
     v = linear(x, layer.v_w, layer.v_b).view(count, config.num_kv_heads, config.head_dim)
     q = apply_rope(q, positions, weights.rope)
     k = apply_rope(k, positions, weights.rope)
-    # All writes can precede gathers because chunks never share blocks. Slots were derived
+    # Shared blocks are read-only this step, so writes can precede gathers. Slots were derived
     # from tables checked in _validate, so the per-call checks are skipped (hot path).
     cache.write_unchecked(index, new_slots, k, v)
     out = q.new_empty(q.shape)
