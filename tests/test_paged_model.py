@@ -93,3 +93,44 @@ def test_validation_before_writes(model):
         with pytest.raises(ValueError):
             forward_paged(weights, config, bad_pool, [valid])
         assert torch.equal(bad_pool.keys, before[0]) and torch.equal(bad_pool.values, before[1])
+
+
+@pytest.mark.parametrize("backend", ["batched", "triton"])
+@pytest.mark.parametrize("block_size", [1, 4, 16])
+@pytest.mark.parametrize("kind", ["mixed", "decode", "prompt"])
+def test_attention_backend_parity(model, backend, block_size, kind):
+    weights, config = model
+    pool = allocate_paged_cache(config, 32, block_size)
+    pool.keys.zero_()
+    pool.values.zero_()
+    tables = [tuple(i + j for j in (5, 0, 3, 1, 4, 2)) for i in (18, 0, 12, 6)]
+    histories = [2, 3, 4, 2]
+    forward_paged(
+        weights,
+        config,
+        pool,
+        [
+            PagedChunk(tuple(range(1, n + 1)), 0, table, True)
+            for n, table in zip(histories, tables, strict=True)
+        ],
+    )
+    lengths = {"mixed": (1, 2, 1, 3), "decode": (1, 1, 1, 1), "prompt": (2, 2, 2, 2)}[kind]
+    chunks = [
+        PagedChunk(tuple(range(10, 10 + length)), start, table, True)
+        for length, start, table in zip(lengths, histories, tables, strict=True)
+    ]
+    other = allocate_paged_cache(config, 32, block_size)
+    other.keys.copy_(pool.keys)
+    other.values.copy_(pool.values)
+    expected = forward_paged(weights, config, pool, chunks, attention="loop")
+    actual = forward_paged(weights, config, other, chunks, attention=backend)
+    torch.testing.assert_close(actual, expected, atol=1e-5, rtol=0)
+    torch.testing.assert_close(other.keys, pool.keys, atol=1e-5, rtol=0)
+    torch.testing.assert_close(other.values, pool.values, atol=1e-5, rtol=0)
+
+
+def test_invalid_attention(model):
+    weights, config = model
+    pool = allocate_paged_cache(config, 4, 4)
+    with pytest.raises(ValueError, match="attention"):
+        forward_paged(weights, config, pool, [PagedChunk((1,), 0, (0,), True)], attention="bad")

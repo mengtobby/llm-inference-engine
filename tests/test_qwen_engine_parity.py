@@ -19,9 +19,10 @@ def expectations(tokenizer, qwen_weights, qwen_config, stop_ids):
     return prompts, expected
 
 
-def test_batched_qwen_parity(expectations, qwen_weights, qwen_config, stop_ids):
+@pytest.mark.parametrize("attention", ["batched", "triton"])
+def test_batched_qwen_parity(expectations, qwen_weights, qwen_config, stop_ids, attention):
     prompts, expected = expectations
-    engine = LLMEngine(qwen_weights, qwen_config, stop_ids=stop_ids)
+    engine = LLMEngine(qwen_weights, qwen_config, stop_ids=stop_ids, attention=attention)
     for name, ids in prompts.items():
         engine.add_request(ids, 24, request_id=name)
     assert drain(engine) == expected
