@@ -12,6 +12,7 @@ from run_phase4 import CHAT_QUESTIONS
 
 from minivllm.benchmark import machine_info, to_markdown
 from minivllm.compare_bench import (
+    HF_REFERENCE,
     SystemRun,
     agreement,
     run_minivllm_engine,
@@ -31,7 +32,7 @@ def _details(runs: list[SystemRun]) -> dict[str, dict[str, object]]:
     first = {}
     for run in runs:
         first.setdefault(run.name, run)
-    reference = first.pop("HF one at a time")
+    reference = first.pop(HF_REFERENCE)
     details = {}
     for name, run in first.items():
         result = agreement(reference.outputs, run.outputs)
@@ -119,7 +120,7 @@ def main(argv: list[str] | None = None) -> int:
         for system in systems if p % 2 == 0 else reversed(systems):
             logging.info("Pass %d: %s", p + 1, system.func.__name__)
             runs.append(system(prompts=prompts, max_new_tokens=settings["max_new_tokens"]))
-    rows = summarize(runs, reference="HF one at a time")
+    rows = summarize(runs, reference=HF_REFERENCE)
     details = _details(runs)
     result = {"machine": machine_info(), "settings": settings, "rows": rows, "agreement": details}
     args.output_dir.mkdir(parents=True, exist_ok=True)

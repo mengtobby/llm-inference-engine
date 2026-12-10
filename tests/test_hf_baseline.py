@@ -1,3 +1,4 @@
+import json
 import sys
 from pathlib import Path
 
@@ -25,6 +26,19 @@ def test_greedy_settings():
 
 def test_hf_baselines_match_minivllm(tmp_path):
     path = make_tiny_hf_checkpoint(tmp_path, seed=42)
+    # Mimic Qwen's shipped defaults (sampling + repetition penalty); greedy_kwargs must beat them.
+    (path / "generation_config.json").write_text(
+        json.dumps(
+            {
+                "do_sample": True,
+                "temperature": 0.7,
+                "top_p": 0.8,
+                "top_k": 20,
+                "repetition_penalty": 1.1,
+            }
+        ),
+        encoding="utf-8",
+    )
     config = load_config(path)
     weights = load_weights(path, config)
     model = load_hf_model(path)

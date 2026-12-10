@@ -12,6 +12,16 @@ from minivllm.loadgen import percentile
 from minivllm.scheduler import SchedulerConfig
 from minivllm.weights import ModelWeights
 
+HF_REFERENCE = "HF one at a time"
+
+
+def validate_workload(prompts: Sequence[Sequence[int]], max_new_tokens: int) -> None:
+    """Reject empty workloads; every system runner calls this, so they fail the same way."""
+    if not prompts or any(not prompt for prompt in prompts):
+        raise ValueError("prompts must contain at least one nonempty prompt")
+    if type(max_new_tokens) is not int or max_new_tokens < 1:
+        raise ValueError("max_new_tokens must be a positive integer")
+
 
 @dataclass(frozen=True)
 class SystemRun:
@@ -39,6 +49,7 @@ def run_minivllm_sequential(
     stop_ids: Collection[int],
 ) -> SystemRun:
     """Measure completion from common arrival, including time spent waiting in the queue."""
+    validate_workload(prompts, max_new_tokens)
     outputs, finishes = [], []
     start = time.perf_counter()
     for prompt in prompts:
@@ -59,11 +70,16 @@ def run_minivllm_engine(
     scheduler_config: SchedulerConfig,
     attention: str = "batched",
 ) -> SystemRun:
-    """Measure each completion from the common arrival seen by all users."""
-    start = time.perf_counter()
+    """Measure each completion from the common arrival seen by all users.
+
+    The engine (and its cache pool) is built before the clock starts, like the HF batch's
+    padded inputs: setup is excluded for every system, only serving is timed.
+    """
+    validate_workload(prompts, max_new_tokens)
     engine = LLMEngine(weights, config, scheduler_config, stop_ids, attention=attention)
+    start = time.perf_counter()
     tokens: list[list[int]] = [[] for _ in prompts]
-    finishes = [0.0] * len(prompts)
+    finishes: list[float | None] = [None] * len(prompts)
     for i, prompt in enumerate(prompts):
         engine.add_request(prompt, max_new_tokens, request_id=str(i))
     while engine.has_unfinished():
@@ -72,8 +88,15 @@ def run_minivllm_engine(
             tokens[index].extend(output.new_token_ids)
             if output.finished:
                 finishes[index] = time.perf_counter() - start
+    if any(finish is None for finish in finishes):
+        raise RuntimeError("engine finished without completing every request")
     outputs = tuple(truncate_at_stop(t, stop_ids) for t in tokens)
-    return SystemRun("minivllm engine", outputs, time.perf_counter() - start, tuple(finishes))
+    return SystemRun(
+        "minivllm engine",
+        outputs,
+        time.perf_counter() - start,
+        tuple(f for f in finishes if f is not None),
+    )
 
 
 def agreement(
@@ -108,6 +131,8 @@ def _summary_row(
     count = len(first.outputs)
     if any(len(run.outputs) != count or len(run.finish_s) != count for run in passes):
         raise ValueError(f"inconsistent output or finish count for {name}")
+    if any(run.outputs != first.outputs for run in passes):
+        raise ValueError(f"passes of {name} produced different outputs")
     wall = statistics.mean(run.wall_s for run in passes)
     if wall <= 0:
         raise ValueError(f"mean wall time must be positive for {name}")

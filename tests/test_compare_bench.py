@@ -8,6 +8,7 @@ from minivllm.compare_bench import (
     run_minivllm_sequential,
     summarize,
     truncate_at_stop,
+    validate_workload,
 )
 from minivllm.config import load_config
 from minivllm.generation import generate
@@ -73,3 +74,18 @@ def test_summary():
         summarize(runs, "missing")
     with pytest.raises(ValueError, match="count"):
         summarize(runs + [SystemRun("ref", (), 1, ())], "ref")
+
+
+def test_empty_workloads_rejected():
+    for prompts, count in (([], 4), ([[1], []], 4), ([[1]], 0)):
+        with pytest.raises(ValueError):
+            validate_workload(prompts, count)
+
+
+def test_summary_rejects_passes_with_different_outputs():
+    runs = [
+        SystemRun("a", ((1, 2),), 1.0, (1.0,)),
+        SystemRun("a", ((1, 3),), 1.0, (1.0,)),
+    ]
+    with pytest.raises(ValueError, match="different outputs"):
+        summarize(runs, "a")
