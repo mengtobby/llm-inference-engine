@@ -3,7 +3,7 @@
 import random
 import statistics
 import time
-from collections.abc import Collection, Sequence
+from collections.abc import Callable, Collection, Sequence
 
 import torch
 
@@ -12,7 +12,6 @@ from minivllm.config import ModelConfig
 from minivllm.engine import LLMEngine, drain
 from minivllm.paged_cache import PagedKVCache, allocate_paged_cache
 from minivllm.paged_model import ATTENTION_BACKENDS, PagedChunk, forward_paged
-from minivllm.paging_bench import _paired_ms
 from minivllm.scheduler import SchedulerConfig
 from minivllm.weights import ModelWeights
 
@@ -71,6 +70,20 @@ def _sync(weights: ModelWeights) -> None:
         torch.cuda.synchronize(weights.embed.device)
 
 
+def _round_robin_ms(fns: Sequence[Callable[[], object]], repeats: int) -> list[list[float]]:
+    """Rotate execution order to reduce drift while preserving paired measurements."""
+    for fn in fns:
+        fn()
+    times: list[list[float]] = [[] for _ in fns]
+    for repeat in range(repeats):
+        for offset in range(len(fns)):
+            index = (repeat + offset) % len(fns)
+            start = time.perf_counter()
+            fns[index]()
+            times[index].append((time.perf_counter() - start) * 1000)
+    return times
+
+
 def bench_decode_step(
     weights: ModelWeights,
     config: ModelConfig,
@@ -103,25 +116,13 @@ def bench_decode_step(
             "block_size": block_size,
             "max_abs_diff": diff,
         }
-        if len(backends) == 2:
-            a, b, change = _paired_ms(lambda: run(backends[0]), lambda: run(backends[1]), repeats)
-            row.update(
-                {
-                    f"{backends[0]}_ms": a,
-                    f"{backends[1]}_ms": b,
-                    "speedup": a / b,
-                    "paired_change_pct": change,
-                }
-            )
-        else:
-            for backend in backends:
-                run(backend)
-                times = []
-                for _ in range(repeats):
-                    start = time.perf_counter()
-                    run(backend)
-                    times.append((time.perf_counter() - start) * 1000)
-                row[f"{backend}_ms"] = statistics.median(times)
+        times = _round_robin_ms([lambda backend=b: run(backend) for b in backends], repeats)
+        for i, backend in enumerate(backends):
+            row[f"{backend}_ms"] = statistics.median(times[i])
+            if i:
+                row[f"{backend}_speedup"] = statistics.median(
+                    first / other for first, other in zip(times[0], times[i], strict=True)
+                )
         rows.append(row)
     return rows
 

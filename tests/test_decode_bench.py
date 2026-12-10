@@ -3,7 +3,12 @@ import torch
 from tiny_model import make_tiny_model_dir
 
 from minivllm.config import load_config
-from minivllm.decode_bench import bench_decode_step, bench_end_to_end, profile_decode_step
+from minivllm.decode_bench import (
+    _round_robin_ms,
+    bench_decode_step,
+    bench_end_to_end,
+    profile_decode_step,
+)
 from minivllm.scheduler import SchedulerConfig
 from minivllm.weights import load_weights
 
@@ -27,13 +32,12 @@ def test_decode(model):
         "block_size",
         "loop_ms",
         "batched_ms",
-        "speedup",
-        "paired_change_pct",
+        "batched_speedup",
         "max_abs_diff",
     } <= row.keys()
-    assert row["speedup"] > 0 and row["max_abs_diff"] < 1e-4
-    single = bench_decode_step(weights, config, [1], 1, 4, 2, ("loop",))[0]
-    assert "loop_ms" in single and "speedup" not in single
+    assert row["batched_speedup"] > 0 and row["max_abs_diff"] < 1e-4
+    single = bench_decode_step(weights, config, [1], 1, 4, 2, ("batched",))[0]
+    assert "batched_ms" in single and "batched_speedup" not in single
     for args in [
         ([], 8, 4, 2, ("loop",)),
         ([1], 0, 4, 2, ("loop",)),
@@ -65,3 +69,11 @@ def test_profile(model):
             (op["self_ms"] for op in row["top"]), reverse=True
         )
     assert batched["op_calls"] < loop["op_calls"]
+
+
+def test_round_robin_order():
+    calls = []
+    fns = [lambda i=i: calls.append(i) for i in range(3)]
+    times = _round_robin_ms(fns, 3)
+    assert calls == [0, 1, 2, 0, 1, 2, 1, 2, 0, 2, 0, 1]
+    assert all(len(row) == 3 for row in times)
