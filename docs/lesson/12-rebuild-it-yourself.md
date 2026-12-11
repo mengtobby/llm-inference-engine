@@ -1,4 +1,4 @@
-# Chapter 9: Rebuild it yourself
+# Chapter 12: Rebuild it yourself
 
 If you can rebuild something from an empty folder, you understand it. This chapter is the build
 order, with the test that proves each step before moving on, and the traps this project actually
@@ -208,6 +208,75 @@ small enough to force preemption (greedy, and a seeded-sampling test), asserting
 tight pool. **Benchmark**: a chat workload with natural stops, reserve vs on demand in the same
 pool, a block-size sweep, and the gather cost (Chapter 8).
 
+## Step 19: Batched decode attention (decode_attention.py)
+
+`make_decode_batch(tables, context_lens, block_size, device)` builds, once per forward pass, the
+padded int32 block tables, int32 lengths, a `[N, L_max]` slot grid (the slot formula for every
+position at once; padding → slot 0) and its mask. `batched_decode_attention` does one
+`index_select` for all histories, a copy-free GQA reshape `[N, Hkv, group, d]`, two `einsum`s and
+a masked softmax.
+
+**Tests**: the hand example (block size 4, tables `(3, 1)` and `(0,)`, lengths 6 and 2 → slots
+`12 13 14 15 4 5` and `0 1 0 0 0 0`); vs the Phase 4 path (gather + `gqa_attention`) over GQA
+groups 1/2/7, block sizes 1/4/16, lengths 1, one block, one block + 1 and five blocks + 3, with
+**shuffled** tables; tolerance 1e-5.
+
+## Step 20: The Triton kernel (kernels/paged_attention.py)
+
+Set `TRITON_INTERPRET=1` with `setdefault` before importing Triton when no GPU is present. Grid
+`(N, Hkv)`; each program loads its group's queries, walks its block table, loads each key/value
+block straight from the pool, and keeps `m`, `l`, `acc` (online softmax). Only shapes are
+`constexpr`; strides and scale are runtime arguments. The launcher checks shapes, dtypes,
+power-of-two sizes and (unless `validate=False`) that lengths and block ids are in range.
+
+**Tests**: the same grid as step 19 plus Qwen's exact shape (14 heads, 2 KV heads, head dim 64);
+then **break it on purpose**: delete the rescale, and read block `b` instead of `table[b]`; both
+must fail (10 of 17 tests fail for each). A fresh-process test proves the package never imports
+Triton unless asked.
+
+## Step 21: Backend switch (paged_model.py, engine.py, server.py)
+
+`forward_paged(..., attention="loop" | "batched" | "triton")`: single-token chunks go through the
+chosen decode path in one call; multi-token chunks keep the loop. Build the decode plan once per
+pass. Engine default `"batched"`; `"triton"` checks power-of-two shapes at construction.
+
+**Tests**: each backend = `loop` on mixed, decode-only and prompt-only batches (logits and cache
+contents); engine = Phase 2 `generate` per backend, including under preemption; real model: one
+24-layer decode step through Triton = loop (full generation through the interpreter would take
+hours: ~21 s per call).
+
+## Step 22: Prefix cache (prefix_cache.py)
+
+`block_hashes`: chained SHA-256 over full blocks. `PrefixCachingAllocator`: reference counts, an
+`OrderedDict` free queue that keeps cached blocks (evicting their digest only when `allocate`
+takes them), reverse-order release, first-writer-wins `register`, `lookup` that stops at the first
+miss.
+
+**Tests**: hash chaining and partial blocks; every allocator operation; a seeded random sequence
+of operations checking the invariants after each.
+
+## Step 23: Scheduler and engine with prefix caching (scheduler.py, paged_model.py, engine.py)
+
+Requests carry token ids. At admission: hash the full blocks before `known − 1`, acquire the hits,
+allocate the rest, start computing at the hit length. Register completed blocks at the **start of
+the next** `schedule()` (and in `finish` and preemption). `forward_paged` allows shared blocks
+that nobody writes this step.
+
+**Tests**: hit after the first request ran; no hit in the same step; the `known − 1` cap;
+preempted request re-hits its own blocks; random simulations where **preemptions really happen**
+(assert it) checking that every written block has count 1; engine = `generate` with caching on,
+under preemption; server reports `cached_tokens`.
+
+## Step 24: Comparison (compare_bench.py, benchmarks/hf_baseline.py, run_phase7.py)
+
+Run the same prompts through HF one at a time, HF as one static padded batch, minivllm one at a
+time and the minivllm engine; time from a common start; truncate every output at the first stop
+token; compare per request. Override **every** sampling default in HF's generation config
+(Qwen's turns on sampling and a repetition penalty), and left-pad the batch.
+
+**Tests**: on a tiny checkpoint whose generation config *enables* sampling and a repetition
+penalty, HF one-at-a-time = HF batch = minivllm, token for token.
+
 ---
 
 ## The traps this project actually hit
@@ -229,3 +298,8 @@ pool, a block-size sweep, and the gather cost (Chapter 8).
 | Validation inside the hot loop | `write`/`gather` re-checked (with a sort) for every layer of every request | Validate once per pass, unchecked calls inside | Checks belong at boundaries; measure before trusting a timing |
 | Preemption rules passed with code broken | Deleting "no admission after preempting", or requeueing the victim at the back, kept tests green | A test with another request already waiting | Mutation-check each rule you claim |
 | `--basetemp` in pipeline gates | Test temp folders undeletable by the verifier | Use pytest's default temp | (Tooling) sandbox permissions differ per account |
+| Kernel strides as compile-time constants | Fine in the interpreter; on a GPU, a recompile every time the block-table width grows | Strides as runtime arguments; only shapes `constexpr` | Some bugs only show on the real hardware: read the code with the hardware in mind |
+| Kernel test on real model planned as full generation | 21 s per interpreted call → ~3.5 hours | One 24-layer decode step at real shapes; full generation on the tiny model | Measure a test's cost before writing it into the plan |
+| Prefix caching tests never preempted | Engine pool big enough that nothing was evicted; simulation preempted once in six runs | Tight pool, assert `num_preemptions > 0` | A test that's meant to cover X must assert X happened |
+| HF's shipped generation config | `generate()` silently samples with a repetition penalty | Override every option; test with a config that enables them | Library defaults are part of the experiment |
+| Concurrent CPU jobs | A build worker's own test run was starved and gave up | Run heavy jobs one at a time | Shared machines distort both timing *and* timeouts |

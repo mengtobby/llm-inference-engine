@@ -123,7 +123,8 @@ def plot_phase7(data: dict, out: Path, theme: Theme) -> Path:
         theme,
         2,
         "Same 24 chat requests, four ways to serve them",
-        "Laptop CPU, fp32, greedy, up to 256 new tokens each; mean of two passes",
+        "Laptop CPU, fp32, greedy, up to 256 new tokens; mean of two passes; "
+        "all four produced identical tokens",
     )
     _hbars(
         left,
@@ -251,7 +252,8 @@ def plot_phase6(data: dict, out: Path, theme: Theme) -> Path:
         theme,
         2,
         "Prefix caching: shared prompt blocks are computed once",
-        f"24 chat requests; shared system prompt of {data['system_prompt_tokens']} tokens",
+        f"24 chat requests, up to {data['settings']['max_new_tokens']} new tokens; shared system "
+        f"prompt of {data['system_prompt_tokens']} tokens; identical outputs on and off",
     )
     _hbars(
         left,
@@ -268,9 +270,12 @@ def plot_phase6(data: dict, out: Path, theme: Theme) -> Path:
         right,
         theme,
         labels,
-        [("caching off", pick("ttft_mean_ms", False)), ("caching on", pick("ttft_mean_ms", True))],
-        lambda v: f"{v / 1000:.1f} s",
-        "Mean time to first token",
+        [
+            ("caching off", [v / 1000 for v in pick("ttft_mean_ms", False)]),
+            ("caching on", [v / 1000 for v in pick("ttft_mean_ms", True)]),
+        ],
+        lambda v: f"{v:.1f} s",
+        "Mean time to first token (s)",
     )
     right.set_yticklabels([])
     return _save(fig, out, "phase6_prefix", theme)

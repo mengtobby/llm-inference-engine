@@ -1,0 +1,117 @@
+{
+  "machine": {
+    "platform": "Windows-11-10.0.26300-SP0",
+    "processor": "Intel64 Family 6 Model 189 Stepping 1, GenuineIntel",
+    "torch_version": "2.15.0+cpu",
+    "threads": 8
+  },
+  "settings": {
+    "threads": 8,
+    "device": "cpu",
+    "max_new_tokens": 64,
+    "max_num_seqs": 16,
+    "max_num_batched_tokens": 512,
+    "max_cache_tokens": 8192,
+    "block_size": 16,
+    "stagger": 2
+  },
+  "system_prompt_tokens": 320,
+  "scenarios": {
+    "Shared system prompt": [
+      {
+        "caching": false,
+        "arrival_interval": 0,
+        "requests": 24,
+        "prompt_tokens": 8184,
+        "computed_tokens": 9171,
+        "hit_tokens": 0,
+        "hit_rate": 0.0,
+        "steps": 81,
+        "wall_s": 47.02642830001423,
+        "ttft_mean_ms": 18392.417856248965,
+        "ttft_p90_ms": 33282.39256999805,
+        "tokens_per_s": 21.49854957195833,
+        "same_outputs": true
+      },
+      {
+        "caching": true,
+        "arrival_interval": 0,
+        "requests": 24,
+        "prompt_tokens": 8184,
+        "computed_tokens": 2131,
+        "hit_tokens": 7040,
+        "hit_rate": 0.8602150537634409,
+        "steps": 77,
+        "wall_s": 17.521169850006117,
+        "ttft_mean_ms": 4532.847695832364,
+        "ttft_p90_ms": 6693.059510004241,
+        "tokens_per_s": 57.70162658400615,
+        "same_outputs": true
+      }
+    ],
+    "Shared system prompt, staggered": [
+      {
+        "caching": false,
+        "arrival_interval": 2,
+        "requests": 24,
+        "prompt_tokens": 8184,
+        "computed_tokens": 9171,
+        "hit_tokens": 0,
+        "hit_rate": 0.0,
+        "steps": 110,
+        "wall_s": 55.475406049983576,
+        "ttft_mean_ms": 1631.4214875019388,
+        "ttft_p90_ms": 1753.555679996498,
+        "tokens_per_s": 18.224292023912085,
+        "same_outputs": true
+      },
+      {
+        "caching": true,
+        "arrival_interval": 2,
+        "requests": 24,
+        "prompt_tokens": 8184,
+        "computed_tokens": 1811,
+        "hit_tokens": 7360,
+        "hit_rate": 0.8993157380254154,
+        "steps": 110,
+        "wall_s": 22.830045000009704,
+        "ttft_mean_ms": 306.7419791677821,
+        "ttft_p90_ms": 312.8602500073613,
+        "tokens_per_s": 44.283749769199765,
+        "same_outputs": true
+      }
+    ],
+    "Control": [
+      {
+        "caching": false,
+        "arrival_interval": 0,
+        "requests": 24,
+        "prompt_tokens": 888,
+        "computed_tokens": 2046,
+        "hit_tokens": 0,
+        "hit_rate": 0.0,
+        "steps": 113,
+        "wall_s": 21.54526444998919,
+        "ttft_mean_ms": 3818.694647919377,
+        "ttft_p90_ms": 5894.000230001986,
+        "tokens_per_s": 54.86124353421863,
+        "same_outputs": true
+      },
+      {
+        "caching": true,
+        "arrival_interval": 0,
+        "requests": 24,
+        "prompt_tokens": 888,
+        "computed_tokens": 1886,
+        "hit_tokens": 160,
+        "hit_rate": 0.18018018018018017,
+        "steps": 113,
+        "wall_s": 21.04330150000169,
+        "ttft_mean_ms": 3584.5419812479427,
+        "ttft_p90_ms": 5259.8905200196905,
+        "tokens_per_s": 56.16989330309719,
+        "same_outputs": true
+      }
+    ]
+  }
+}

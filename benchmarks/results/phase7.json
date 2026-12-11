@@ -1,0 +1,461 @@
+{
+  "machine": {
+    "platform": "Windows-11-10.0.26300-SP0",
+    "processor": "Intel64 Family 6 Model 189 Stepping 1, GenuineIntel",
+    "torch_version": "2.15.0+cpu",
+    "threads": 8
+  },
+  "settings": {
+    "threads": 8,
+    "device": "cpu",
+    "max_new_tokens": 256,
+    "max_num_seqs": 16,
+    "max_num_batched_tokens": 512,
+    "max_cache_tokens": 8192,
+    "block_size": 16,
+    "attention": "batched",
+    "passes": 2
+  },
+  "rows": [
+    {
+      "system": "HF one at a time",
+      "passes": 2,
+      "wall_s": 244.4085741500021,
+      "generated_tokens": 3700,
+      "tokens_per_s": 15.138585104339182,
+      "finish_mean_s": 84.44114775833866,
+      "finish_p90_s": 206.27307281999964,
+      "identical_to_reference": 24,
+      "requests": 24,
+      "speedup_vs_reference": 1.0
+    },
+    {
+      "system": "minivllm one at a time",
+      "passes": 2,
+      "wall_s": 238.64810099999886,
+      "generated_tokens": 3700,
+      "tokens_per_s": 15.503999338339666,
+      "finish_mean_s": 84.18407972500063,
+      "finish_p90_s": 201.51265495000115,
+      "identical_to_reference": 24,
+      "requests": 24,
+      "speedup_vs_reference": 1.0241379383530198
+    },
+    {
+      "system": "HF static batch",
+      "passes": 2,
+      "wall_s": 55.608359199992265,
+      "generated_tokens": 3700,
+      "tokens_per_s": 66.53675909934985,
+      "finish_mean_s": 55.608359199992265,
+      "finish_p90_s": 55.608359199992265,
+      "identical_to_reference": 24,
+      "requests": 24,
+      "speedup_vs_reference": 4.395176870279533
+    },
+    {
+      "system": "minivllm engine",
+      "passes": 2,
+      "wall_s": 53.58617049999884,
+      "generated_tokens": 3700,
+      "tokens_per_s": 69.04766594582608,
+      "finish_mean_s": 31.356781906249427,
+      "finish_p90_s": 50.0158130550044,
+      "identical_to_reference": 24,
+      "requests": 24,
+      "speedup_vs_reference": 4.561038265460812
+    }
+  ],
+  "agreement": {
+    "minivllm one at a time": {
+      "requests": 24,
+      "identical": 24,
+      "first_divergence": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ],
+      "matching_prefix_tokens": 3700,
+      "reference_tokens": 3700,
+      "questions": [
+        {
+          "question": "What is the capital of France?",
+          "first_divergence": null
+        },
+        {
+          "question": "Name three primary colors.",
+          "first_divergence": null
+        },
+        {
+          "question": "What is 12 times 12?",
+          "first_divergence": null
+        },
+        {
+          "question": "Who wrote Hamlet?",
+          "first_divergence": null
+        },
+        {
+          "question": "How many days are in a leap year?",
+          "first_divergence": null
+        },
+        {
+          "question": "What is the largest planet?",
+          "first_divergence": null
+        },
+        {
+          "question": "What is the chemical symbol for water?",
+          "first_divergence": null
+        },
+        {
+          "question": "Name a mammal that can fly.",
+          "first_divergence": null
+        },
+        {
+          "question": "What is the square root of 81?",
+          "first_divergence": null
+        },
+        {
+          "question": "Which ocean is the largest?",
+          "first_divergence": null
+        },
+        {
+          "question": "What language is spoken in Brazil?",
+          "first_divergence": null
+        },
+        {
+          "question": "How many sides does a hexagon have?",
+          "first_divergence": null
+        },
+        {
+          "question": "Explain how a hash table works.",
+          "first_divergence": null
+        },
+        {
+          "question": "Write a short story about a robot learning to paint.",
+          "first_divergence": null
+        },
+        {
+          "question": "Describe the water cycle in detail.",
+          "first_divergence": null
+        },
+        {
+          "question": "Explain the causes of the seasons.",
+          "first_divergence": null
+        },
+        {
+          "question": "How does a bicycle stay balanced?",
+          "first_divergence": null
+        },
+        {
+          "question": "Describe how a seed grows into a tree.",
+          "first_divergence": null
+        },
+        {
+          "question": "Explain the difference between weather and climate.",
+          "first_divergence": null
+        },
+        {
+          "question": "How do vaccines train the immune system?",
+          "first_divergence": null
+        },
+        {
+          "question": "Describe the steps involved in baking bread.",
+          "first_divergence": null
+        },
+        {
+          "question": "Explain how a solar panel produces electricity.",
+          "first_divergence": null
+        },
+        {
+          "question": "Compare renewable and nonrenewable energy sources.",
+          "first_divergence": null
+        },
+        {
+          "question": "Write a poem about a quiet forest.",
+          "first_divergence": null
+        }
+      ]
+    },
+    "HF static batch": {
+      "requests": 24,
+      "identical": 24,
+      "first_divergence": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ],
+      "matching_prefix_tokens": 3700,
+      "reference_tokens": 3700,
+      "questions": [
+        {
+          "question": "What is the capital of France?",
+          "first_divergence": null
+        },
+        {
+          "question": "Name three primary colors.",
+          "first_divergence": null
+        },
+        {
+          "question": "What is 12 times 12?",
+          "first_divergence": null
+        },
+        {
+          "question": "Who wrote Hamlet?",
+          "first_divergence": null
+        },
+        {
+          "question": "How many days are in a leap year?",
+          "first_divergence": null
+        },
+        {
+          "question": "What is the largest planet?",
+          "first_divergence": null
+        },
+        {
+          "question": "What is the chemical symbol for water?",
+          "first_divergence": null
+        },
+        {
+          "question": "Name a mammal that can fly.",
+          "first_divergence": null
+        },
+        {
+          "question": "What is the square root of 81?",
+          "first_divergence": null
+        },
+        {
+          "question": "Which ocean is the largest?",
+          "first_divergence": null
+        },
+        {
+          "question": "What language is spoken in Brazil?",
+          "first_divergence": null
+        },
+        {
+          "question": "How many sides does a hexagon have?",
+          "first_divergence": null
+        },
+        {
+          "question": "Explain how a hash table works.",
+          "first_divergence": null
+        },
+        {
+          "question": "Write a short story about a robot learning to paint.",
+          "first_divergence": null
+        },
+        {
+          "question": "Describe the water cycle in detail.",
+          "first_divergence": null
+        },
+        {
+          "question": "Explain the causes of the seasons.",
+          "first_divergence": null
+        },
+        {
+          "question": "How does a bicycle stay balanced?",
+          "first_divergence": null
+        },
+        {
+          "question": "Describe how a seed grows into a tree.",
+          "first_divergence": null
+        },
+        {
+          "question": "Explain the difference between weather and climate.",
+          "first_divergence": null
+        },
+        {
+          "question": "How do vaccines train the immune system?",
+          "first_divergence": null
+        },
+        {
+          "question": "Describe the steps involved in baking bread.",
+          "first_divergence": null
+        },
+        {
+          "question": "Explain how a solar panel produces electricity.",
+          "first_divergence": null
+        },
+        {
+          "question": "Compare renewable and nonrenewable energy sources.",
+          "first_divergence": null
+        },
+        {
+          "question": "Write a poem about a quiet forest.",
+          "first_divergence": null
+        }
+      ]
+    },
+    "minivllm engine": {
+      "requests": 24,
+      "identical": 24,
+      "first_divergence": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ],
+      "matching_prefix_tokens": 3700,
+      "reference_tokens": 3700,
+      "questions": [
+        {
+          "question": "What is the capital of France?",
+          "first_divergence": null
+        },
+        {
+          "question": "Name three primary colors.",
+          "first_divergence": null
+        },
+        {
+          "question": "What is 12 times 12?",
+          "first_divergence": null
+        },
+        {
+          "question": "Who wrote Hamlet?",
+          "first_divergence": null
+        },
+        {
+          "question": "How many days are in a leap year?",
+          "first_divergence": null
+        },
+        {
+          "question": "What is the largest planet?",
+          "first_divergence": null
+        },
+        {
+          "question": "What is the chemical symbol for water?",
+          "first_divergence": null
+        },
+        {
+          "question": "Name a mammal that can fly.",
+          "first_divergence": null
+        },
+        {
+          "question": "What is the square root of 81?",
+          "first_divergence": null
+        },
+        {
+          "question": "Which ocean is the largest?",
+          "first_divergence": null
+        },
+        {
+          "question": "What language is spoken in Brazil?",
+          "first_divergence": null
+        },
+        {
+          "question": "How many sides does a hexagon have?",
+          "first_divergence": null
+        },
+        {
+          "question": "Explain how a hash table works.",
+          "first_divergence": null
+        },
+        {
+          "question": "Write a short story about a robot learning to paint.",
+          "first_divergence": null
+        },
+        {
+          "question": "Describe the water cycle in detail.",
+          "first_divergence": null
+        },
+        {
+          "question": "Explain the causes of the seasons.",
+          "first_divergence": null
+        },
+        {
+          "question": "How does a bicycle stay balanced?",
+          "first_divergence": null
+        },
+        {
+          "question": "Describe how a seed grows into a tree.",
+          "first_divergence": null
+        },
+        {
+          "question": "Explain the difference between weather and climate.",
+          "first_divergence": null
+        },
+        {
+          "question": "How do vaccines train the immune system?",
+          "first_divergence": null
+        },
+        {
+          "question": "Describe the steps involved in baking bread.",
+          "first_divergence": null
+        },
+        {
+          "question": "Explain how a solar panel produces electricity.",
+          "first_divergence": null
+        },
+        {
+          "question": "Compare renewable and nonrenewable energy sources.",
+          "first_divergence": null
+        },
+        {
+          "question": "Write a poem about a quiet forest.",
+          "first_divergence": null
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,228 @@
+{
+  "machine": {
+    "platform": "Windows-11-10.0.26300-SP0",
+    "processor": "Intel64 Family 6 Model 189 Stepping 1, GenuineIntel",
+    "torch_version": "2.15.0+cpu",
+    "threads": 8
+  },
+  "settings": {
+    "threads": 8,
+    "device": "cpu",
+    "backends": [
+      "loop",
+      "batched"
+    ],
+    "batch_sizes": [
+      1,
+      4,
+      8,
+      16
+    ],
+    "history": 256,
+    "block_size": 16,
+    "repeats": 15,
+    "max_new_tokens": 256,
+    "max_num_seqs": 16,
+    "max_num_batched_tokens": 512,
+    "max_cache_tokens": 2048,
+    "profile_batch": 16,
+    "profile_history": 256,
+    "profile_top": 12
+  },
+  "decode_step": [
+    {
+      "batch": 1,
+      "history": 256,
+      "block_size": 16,
+      "max_abs_diff": 0.0,
+      "loop_ms": 204.41949999076314,
+      "batched_ms": 185.03429999691434,
+      "batched_speedup": 1.004400155115186
+    },
+    {
+      "batch": 4,
+      "history": 256,
+      "block_size": 16,
+      "max_abs_diff": 0.0,
+      "loop_ms": 178.65980000351556,
+      "batched_ms": 146.2617999932263,
+      "batched_speedup": 1.2468990310762151
+    },
+    {
+      "batch": 8,
+      "history": 256,
+      "block_size": 16,
+      "max_abs_diff": 0.0,
+      "loop_ms": 293.165900016902,
+      "batched_ms": 211.56680001877248,
+      "batched_speedup": 1.5047350655317897
+    },
+    {
+      "batch": 16,
+      "history": 256,
+      "block_size": 16,
+      "max_abs_diff": 0.0,
+      "loop_ms": 415.95090000191703,
+      "batched_ms": 247.07449998822995,
+      "batched_speedup": 1.8802647273138653
+    }
+  ],
+  "end_to_end": [
+    {
+      "attention": "loop",
+      "wall_s": 111.00534080000944,
+      "generated_tokens": 3700,
+      "steps": 446,
+      "tokens_per_s": 33.3317295666524,
+      "same_outputs": true
+    },
+    {
+      "attention": "batched",
+      "wall_s": 78.56071394999162,
+      "generated_tokens": 3700,
+      "steps": 446,
+      "tokens_per_s": 47.09733165555574,
+      "same_outputs": true
+    }
+  ],
+  "profile": [
+    {
+      "backend": "loop",
+      "batch": 16,
+      "history": 256,
+      "total_ms": 2842.725100024836,
+      "op_calls": 50264,
+      "top": [
+        {
+          "name": "aten::mm",
+          "self_ms": 72.84140000000055,
+          "calls": 169
+        },
+        {
+          "name": "aten::bmm",
+          "self_ms": 26.12619999999957,
+          "calls": 768
+        },
+        {
+          "name": "aten::index_select",
+          "self_ms": 22.560100000000347,
+          "calls": 768
+        },
+        {
+          "name": "aten::matmul",
+          "self_ms": 10.151800000000216,
+          "calls": 937
+        },
+        {
+          "name": "aten::reshape",
+          "self_ms": 7.799899999999799,
+          "calls": 3994
+        },
+        {
+          "name": "aten::exp",
+          "self_ms": 7.761299999999828,
+          "calls": 384
+        },
+        {
+          "name": "aten::select",
+          "self_ms": 6.909299999998959,
+          "calls": 2352
+        },
+        {
+          "name": "aten::as_strided",
+          "self_ms": 6.028000000000796,
+          "calls": 9179
+        },
+        {
+          "name": "aten::mul",
+          "self_ms": 5.875999999999303,
+          "calls": 730
+        },
+        {
+          "name": "aten::copy_",
+          "self_ms": 5.8622000000011445,
+          "calls": 1634
+        },
+        {
+          "name": "aten::any",
+          "self_ms": 4.560400000000409,
+          "calls": 480
+        },
+        {
+          "name": "aten::sum",
+          "self_ms": 4.4190000000001906,
+          "calls": 433
+        }
+      ]
+    },
+    {
+      "backend": "batched",
+      "batch": 16,
+      "history": 256,
+      "total_ms": 216.04120000847615,
+      "op_calls": 8392,
+      "top": [
+        {
+          "name": "aten::mm",
+          "self_ms": 86.76890000000009,
+          "calls": 169
+        },
+        {
+          "name": "aten::copy_",
+          "self_ms": 7.953699999999995,
+          "calls": 197
+        },
+        {
+          "name": "aten::index_select",
+          "self_ms": 5.505200000000099,
+          "calls": 48
+        },
+        {
+          "name": "aten::bmm",
+          "self_ms": 4.022299999999979,
+          "calls": 48
+        },
+        {
+          "name": "aten::mul",
+          "self_ms": 3.6338000000000457,
+          "calls": 355
+        },
+        {
+          "name": "aten::index",
+          "self_ms": 2.9242999999999983,
+          "calls": 139
+        },
+        {
+          "name": "aten::add",
+          "self_ms": 2.2501999999997846,
+          "calls": 234
+        },
+        {
+          "name": "aten::einsum",
+          "self_ms": 1.8369999999999282,
+          "calls": 48
+        },
+        {
+          "name": "aten::silu",
+          "self_ms": 1.6333000000000193,
+          "calls": 24
+        },
+        {
+          "name": "aten::permute",
+          "self_ms": 1.613900000000211,
+          "calls": 409
+        },
+        {
+          "name": "aten::sum",
+          "self_ms": 1.54160000000006,
+          "calls": 73
+        },
+        {
+          "name": "aten::as_strided",
+          "self_ms": 1.43239999999976,
+          "calls": 1342
+        }
+      ]
+    }
+  ]
+}

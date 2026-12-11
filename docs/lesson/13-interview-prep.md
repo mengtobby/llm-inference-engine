@@ -1,4 +1,4 @@
-# Chapter 10: Interview preparation
+# Chapter 13: Interview preparation
 
 Everything here is drawn from Chapters 1–9. Phase 4 material is marked *Phase 4* so you can
 find it if you studied the earlier version. Practise the pitches out loud, memorise the cheat
@@ -6,7 +6,7 @@ sheet, and answer each question yourself before reading the answer.
 
 ---
 
-## 10.1 Being honest about how it was built
+## 13.1 Being honest about how it was built
 
 The README says all code is AI-written. Interviewers will find that, so say it first, plainly,
 and steer to what you own:
@@ -26,7 +26,7 @@ say "delegated, and I'm reviewing them".
 
 ---
 
-## 10.2 Pitches
+## 13.2 Pitches
 
 ### 30 seconds
 
@@ -68,7 +68,7 @@ slot formula, a preemption trace, the liveness argument) → measurements → li
 
 ---
 
-## 10.3 Numbers to know cold
+## 13.3 Numbers to know cold
 
 | Fact | Value |
 |---|---|
@@ -96,7 +96,7 @@ slot formula, a preemption trace, the liveness argument) → measurements → li
 
 ---
 
-## 10.4 Whiteboard exercises (do these with a pen)
+## 13.4 Whiteboard exercises (do these with a pen)
 
 1. **KV cache size** for a model: `2 × layers × kv_heads × head_dim × bytes`. Qwen 0.5B bf16 → 12 KB.
    Then: how many 4k-token users fit in 20 GB of cache? 20 GB ÷ (4,096 × 12 KB) ≈ 400 users.
@@ -119,7 +119,7 @@ slot formula, a preemption trace, the liveness argument) → measurements → li
 
 ---
 
-## 10.5 Question bank
+## 13.5 Question bank
 
 ### Fundamentals
 
@@ -438,7 +438,7 @@ Poisson-arrival run for the server too.
 
 ---
 
-## 10.6 Limitations to state before they're asked
+## 13.6 Limitations to state before they're asked
 
 - CPU fp32 only so far; no GPU numbers; no bf16.
 - Paged attention gathers each history into a copy every step (~6% of a batch-16 step here).
@@ -449,7 +449,7 @@ Poisson-arrival run for the server too.
 - Benchmarks are laptop runs: wall-clock speed varies up to 2× between runs, so conclusions use
   deterministic counts and within-run ratios; the load generator shares the CPU with the server.
 
-## 10.7 Questions to ask the interviewer
+## 13.7 Questions to ask the interviewer
 
 - "How do you trade TTFT against throughput in your serving stack? Do you use chunked prefill?"
 - "Where is your inference bottleneck today: memory bandwidth, KV capacity, or scheduling
