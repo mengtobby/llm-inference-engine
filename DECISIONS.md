@@ -871,7 +871,7 @@ proven against Phase 3, 2, 1 and Hugging Face.
    Phase 2 greedy. For `triton`: one decode step through all 24 layers for two real prompts,
    logits equal to `loop` within 1e-3 and the same next tokens. (Revised after measuring: one
    interpreted kernel call at Qwen's size takes ~21 s on this laptop, so full 24-token generation
-   for five prompts would take ~3.5 hours. Full generation with `triton` is still checked token
+   for five prompts would take ~3.5 hours (576 batched calls of ~21 s). Full generation with `triton` is still checked token
    for token on the tiny model, including under preemption.)
 5. Two deliberate mutations, run once by hand and recorded: skipping the online-softmax rescale,
    and ignoring the block table (reading block `i` instead of `table[i]`). Both must fail tests 1.
@@ -922,7 +922,8 @@ Decision: A.
 Why: It reuses Phase 4's blocks and block tables directly: a hit is just "put an existing block id
 in the new request's table". It is automatic (no client changes), and the data structure is a
 dictionary plus reference counts. Cost: reuse happens only in whole blocks, so up to
-`block_size − 1` tokens of a shared prefix are recomputed (block size now also sets hit
+`block_size − 1` tokens of a shared prefix are recomputed (a whole block if the entire prompt is
+shared, since the last token is always run) (block size now also sets hit
 granularity, another side of the Phase 4 trade-off).
 
 ## D-041: The block hash
@@ -940,7 +941,7 @@ does that in O(block) work per block instead of rehashing the prefix.
 
 Why sha256 rather than Python's `hash()`: a collision would hand one request another request's
 keys and values: wrong output, and across users a data leak. Python's 64-bit hash of a tuple is
-not collision-resistant (and is randomized per process); vLLM moved to sha256 for this reason.
+not collision-resistant (and is randomized per process); vLLM offers sha256 for this reason.
 Hashing costs microseconds per block, negligible next to a forward pass.
 
 Why only full blocks: a partly filled block is still being written; its contents (and hash) are

@@ -1,8 +1,9 @@
 # Chapter 13: Interview preparation
 
-Everything here is drawn from Chapters 1–9. Phase 4 material is marked *Phase 4* so you can
-find it if you studied the earlier version. Practise the pitches out loud, memorise the cheat
-sheet, and answer each question yourself before reading the answer.
+Everything here is drawn from Chapters 1–12. Material from later phases is marked *Phase 4*,
+*Phase 5*, *Phase 6* or *Phase 7* so you can find it if you studied an earlier version. Practise
+the pitches out loud, memorise the cheat sheet, and answer each question yourself before reading
+the answer.
 
 ---
 
@@ -13,16 +14,26 @@ and steer to what you own:
 
 > "I built it AI-native on purpose: an AI wrote the code, and I owned the engineering. Every design
 > decision was written up with alternatives and trade-offs. For Phases 1 and 2 I approved each one
-> before anything was built. For Phases 3 and 4 I delegated the decisions and reviewed them
-> afterwards. There are 33 decision records in the repo. I can walk you through any line, and I can
+> before anything was built. For Phases 3 to 7 I delegated the decisions and reviewed them
+> afterwards. There are 49 decision records in the repo. I can walk you through any line, and I can
 > tell you why each choice was made and what it cost."
 
 Then *prove* it by explaining things in depth (that's what this course is for). What you must be
 able to do without notes: draw the architecture, derive the KV-cache size and the
 memory-bound argument, trace the scheduler, explain the tolerance story, and read every
-benchmark number, trace a preemption. Phases 3 and 4's decisions were delegated to the AI; once
-you've reviewed D-019..D-033, you can say you reviewed and accepted (or changed) them. Until then,
+benchmark number, trace a preemption, run the online softmax by hand, and explain why a prefix
+cache hit is correct. Phases 3 to 7's decisions were delegated to the AI; once you've reviewed
+D-019..D-049, you can say you reviewed and accepted (or changed) them. Until then,
 say "delegated, and I'm reviewing them".
+
+Two more honesty points that come up in GPU-heavy interviews *(Phase 5, Phase 7)*:
+
+- **The Triton kernel has never run on a GPU.** It is proven correct in Triton's interpreter (on
+  the CPU, in CI, on every push), but its speed is unmeasured. Say so before you're asked: "the
+  kernel is correct at Qwen's real shapes; its GPU timing is pending a rental, and the exact
+  procedure is written down."
+- **The vLLM comparison is a procedure, not a result.** vLLM needs Linux and a GPU; this laptop
+  has neither. The Hugging Face comparison is real and ran here.
 
 ---
 
@@ -35,8 +46,11 @@ say "delegated, and I'm reviewing them".
 > OpenAI-compatible streaming server and a load generator. Each step is measured. The cache made
 > decoding a flat 62 ms per token instead of growing with length, up to 15× faster requests.
 > Batching gave 3.7× more throughput, and a paged KV cache with preemption raised cache
-> utilisation from 50% to 95%, nearly doubling how many requests run at once, with answers proven
-> identical at every step. Next is a Triton paged-attention kernel."
+> utilisation from 50% to 95%, nearly doubling how many requests run at once. Then a Triton
+> paged-attention kernel plus a batched CPU path (1.9× faster decode steps), prefix caching (a
+> shared system prompt: 4× faster time to first token), and a head-to-head with Hugging Face: the
+> same 3,700 tokens exactly, the same speed one at a time, and 4.6× faster with continuous
+> batching."
 
 ### 2 minutes (add the why)
 
@@ -56,15 +70,31 @@ say "delegated, and I'm reviewing them".
    preemption by recomputation when the pool runs out (youngest first, which guarantees progress).
    On real chat answers in the same memory: 50% → 95% utilisation, 4.7 → 8.2 requests per step,
    43% fewer steps, 1.3–1.5× throughput; half the memory paged beat the full memory reserved.
-6. **What's left**: half of a batch step is still the per-request attention loop, plus the paged
-   gather copy (~6%). That's exactly what one batched paged-attention kernel (Phase 5) removes.
+6. **Phase 5** *(Phase 5)*: half of a batch step was the per-request attention loop. Decode rows
+   now go through one batched path (one gather each for keys and values, one `einsum` each for
+   scores and output) on CPU: 1.9× faster at batch 16 (median of paired timings), 1.41× end to end, 6× fewer operator calls. For GPUs, a Triton kernel reads
+   K/V blocks in place through the block table with an online softmax, one program per (sequence,
+   KV head) so GQA's shared keys are read once. Proven in Triton's interpreter, plus deliberate
+   bugs that the tests caught.
+7. **Phase 6** *(Phase 6)*: real traffic repeats prompt starts (system prompts). Full blocks get a
+   chained SHA-256 fingerprint; a new request reuses matching blocks by reference count; free
+   blocks keep their contents until memory is needed. With a 320-token system prompt: 86% less
+   prompt compute, time to first token 18.4 s → 4.5 s, identical outputs.
+8. **Phase 7** *(Phase 7)*: against Hugging Face on 24 real chat requests: the same 3,700 tokens
+   exactly; one at a time we tie (1.02×, both read 2 GB of weights per token); batched we're 4.56×
+   faster than one at a time, and versus HF's static batch the throughput is similar but the mean
+   request finishes at 31 s instead of 56 s, because short answers leave early.
 
 ### 10 minutes
 
 Use the one-page summary in [the course README](README.md) as the outline: premise → Phase 1
 (with the tolerance story) → Phase 2 (with the cache maths) → Phase 3 (draw the flattened batch,
 trace the scheduler, show the server diagram) → Phase 4 (the waste numbers, a block table and the
-slot formula, a preemption trace, the liveness argument) → measurements → limitations → roadmap.
+slot formula, a preemption trace, the liveness argument) → Phase 5 (the profile that motivated it,
+the online softmax on the board, the kernel's grid, how it was proven without a GPU) → Phase 6
+(causality argument, chained hash, reference counts, the one-step registration rule visible in
+the data) → Phase 7 (fairness rules, the four-system table, what not to claim) → limitations →
+what a GPU run would add. The [project report](../report.md) is this outline written out.
 
 ---
 
@@ -92,7 +122,17 @@ slot formula, a preemption trace, the liveness argument) → measurements → li
 | *Phase 4* block size | 1 / 16 / 256 → used 100% / 95% / 54% of held memory; 437 / 446 / 600 steps |
 | *Phase 4* gather copy | +6% on a batch-16 decode step with 256-token histories (paired timing) |
 | Block | 16 tokens × 24,576 B = 393 KB fp32; default pool 1,024 blocks ≈ 403 MB |
-| Tests | 212 fast (CI) + 29 real-model = 241; 96% coverage |
+| *Phase 5* decode step | loop vs batched, 256-token histories: B1 204/185 ms (1.0×), B4 1.2×, B8 1.5×, B16 416/247 ms (**1.9×**); speedups are medians of paired ratios, not ratios of the medians; logits identical |
+| *Phase 5* end to end | Phase 4 chat workload: 111 s → 78.6 s, 33.3 → 47.1 tokens/s (**1.41×**); same 446 steps, identical outputs |
+| *Phase 5* profile | operator calls per batch-16 step 50,264 → 8,392 (6×); gathers and attention products 768 → 48 calls each |
+| *Phase 5* kernel | grid (sequences × KV heads); Qwen: group 7 padded to 8; one interpreted call ≈ 21 s; mutation tests: 10 of 17 fail for each bug |
+| *Phase 6* workload | 320-token system prompt + 24 questions = 8,184 prompt tokens; 64 new tokens; block 16 |
+| *Phase 6* all at once | computed tokens 9,171 → 2,131; hit rate 86% (7,040 = 22 × 320); TTFT mean 18.4 → 4.5 s, p90 33.3 → 6.7 s; 2.7× tokens/s |
+| *Phase 6* staggered | hits 23 × 320; TTFT 1.63 → 0.31 s (5.3×) |
+| *Phase 6* control | default template: 160 hit tokens (10 × 16); 3.8 → 3.6 s; no cost |
+| *Phase 7* | 3,700 identical tokens across 4 systems; HF 1-at-a-time 244 s / 15.1 tok/s; ours 239 s (1.02×); HF static batch 55.6 s (4.40×); engine 53.6 s (4.56×); mean finish 84 / 84 / 56 / **31 s** |
+| Tests | 324 fast (CI) + 31 real-model = 355; 96% coverage (fast suite) |
+| Decisions | D-001..D-049 (49); D-019 onward delegated |
 
 ---
 
@@ -116,6 +156,23 @@ slot formula, a preemption trace, the liveness argument) → measurements → li
     averages 37 + 80 tokens while running: ~8 blocks each → ~16 fit (the measured 8.2 includes the
     tail of the run).
 11. *Phase 4* **Trace a preemption** (Chapter 8.7), then redo it with one more block.
+12. *Phase 5* **Online softmax by hand**: scores `[1, 3 | 2, 5]`, values `[10, 20 | 30, 40]`, two
+    blocks. Carry `(m, l, acc)` through both blocks and check against the two-pass answer
+    (36.88; Chapter 9.4).
+13. *Phase 5* **Kernel grid**: how many programs does one decode step launch per layer for 16
+    requests on Qwen? (16 × 2 KV heads = 32.) How many times is each K/V block read per program,
+    and why not one program per query head? (Once; per query head would read it 7×.)
+14. *Phase 5* **Batched slots**: block size 4, A has table (3, 1) and 6 tokens, B has (0,) and 2.
+    Write the `slots` and `mask` rows (Chapter 9.6).
+15. *Phase 6* **Cache hit length**: block 16, a 341-token prompt whose first 320 tokens are shared
+    and already cached. How many tokens hit? (`(341 − 1) // 16 = 21` blocks are candidates; 20 are
+    shared → 320 tokens hit, 21 computed.) What if the prompt were exactly the 320 shared tokens?
+    (`319 // 16 = 19` blocks → 304 hit, 16 computed: the last token must be run.)
+16. *Phase 6* **Why 22, not 23?** Explain from the step budget why request 1 missed (Chapter
+    10.10).
+17. *Phase 7* **Static vs continuous finish times**: 4 requests needing 10, 10, 10, 100 tokens,
+    all batched. Static: everyone finishes at step 100 (mean 100). Continuous: 10, 10, 10, 100
+    (mean 32.5). Same tokens, same throughput, very different waiting.
 
 ---
 
@@ -359,10 +416,203 @@ deterministic counts (steps, requests per step, waste, preemptions: identical in
 compare configurations only within one run (ratios were 1.29–1.46×), and time small differences
 (the gather) in alternating pairs so drift cancels.
 
-**What would you add next to the memory system?** Prefix caching (share blocks of identical
-prompt prefixes via reference counts and block hashing: Phase 6), a free-block watermark, smarter
-victim choice (e.g. by priority), and on GPU swapping as an alternative to recompute for long
-histories.
+**What would you add next to the memory system?** Prefix caching (done in Phase 6), a free-block
+watermark, smarter victim choice (e.g. by priority), and on GPU swapping as an alternative to
+recompute for long histories.
+
+### Attention kernels and the GPU *(Phase 5)*
+
+**What did Phase 5 change, in one sentence?** Decode attention for all requests in a step now
+happens in one batched path (a batched PyTorch gather, the default everywhere) or one Triton
+kernel launch that reads the paged cache in place (chosen with `attention="triton"`; meant for
+GPUs) instead of one gather and one attention call per request per layer.
+
+**Why did you build it? What evidence?** Phase 3's step breakdown: at batch 16, 124 ms of a
+253 ms step was the per-request attention loop. Phase 4 added a gather copy (~6%). The profile
+confirmed it: 50,264 operator calls in one loop step, 768 of them gathers.
+
+**How does a GPU run code, in two sentences?** Thousands of simple cores grouped into streaming
+multiprocessors run the same small program (a *kernel*) on many pieces of data at once; you
+launch a *grid* of program instances, each finds its piece by its program id. Each launch costs
+microseconds, and global memory (HBM) is fast but far, so good kernels read each byte once and do
+as much as possible per launch.
+
+**What is Triton and why use it instead of CUDA?** A Python-embedded language from OpenAI where
+you write one program over *blocks* of data (`tl.arange`, `tl.load` with masks) and the compiler
+handles threads, memory coalescing and registers. Far less code than CUDA for a decode kernel,
+used by vLLM and PyTorch itself; the trade-off is less control than hand-written CUDA.
+
+**Explain the online softmax.** Keep a running max `m`, a running sum `l` of `exp(s − m)` and a
+running weighted sum `acc` of `exp(s − m)·v`. When a block brings a bigger max, multiply the old
+`l` and `acc` by `alpha = exp(m_old − m_new)` before adding the new block's terms; at the end
+output `acc / l`. It's exact (algebra, not approximation) and visits each block once, so the
+kernel never stores all scores or reads the cache twice. (Do the example on the board.)
+
+**What happens if you forget the rescale?** Silent wrong answers: blocks summed relative to
+different maxima. I deleted it on purpose (mutation test): 10 of 17 tests failed. The 7 survivors
+(5 validation tests and 2 tests that check Triton isn't imported unless asked for) never reach the arithmetic.
+
+**Why is the grid (sequence, KV head) and not (sequence, query head)?** GQA: 7 query heads share
+one KV head in Qwen. One program per KV head loads each K/V block once and uses it for all 7; per
+query head would read the same bytes 7 times, and decode attention is memory-bound.
+
+**Why pad the group from 7 to 8?** `tl.arange` sizes must be powers of two. Row 8 is masked on
+load (zeros) and on store, so it costs a little arithmetic and nothing else.
+
+**How do you handle the last, partial block?** A `valid` mask (`position < context length`)
+masks the loads and sets those scores to −∞, so their weight is `exp(−∞) = 0`. Block 0 always has
+a valid token, so the running max is finite after the first block and no `NaN` appears.
+
+**Why not `tl.dot` / tensor cores?** `tl.dot` needs every dimension ≥ 16, and decode has one
+query row per head. Decode attention is memory-bound anyway: what matters is reading bytes once.
+Prefill kernels (many query rows) do use `tl.dot`.
+
+**What is `constexpr`, and what bug did review catch there?** Compile-time constants: Triton
+specializes and caches the compiled kernel per distinct value. Shapes used by `tl.arange` must be
+constexpr. The first version also made strides constexpr; the block table's row stride grows by
+one every 16 tokens during serving, so on a GPU the kernel would have recompiled again and again.
+Tests in the interpreter can't see that; a reviewer reading the code did. Now strides are runtime
+arguments.
+
+**How did you test a GPU kernel without a GPU?** `TRITON_INTERPRET=1` runs the kernel in Python
+with NumPy, same semantics, on the CPU and in CI. Unit tests against the reference over group
+sizes 1/2/7, block sizes 1/4/16, lengths around block boundaries, shuffled tables; model-level
+equality with the loop; one full 24-layer real-model decode step (within 1e-3, same next tokens);
+and the two mutation tests. What it can't tell you: speed, and GPU-only performance bugs.
+
+**Why not test full generation through the kernel on the real model?** One interpreted call at
+Qwen's size takes ~21 s; 24 tokens × 24 layers = 576 calls (the five prompts share each call)
+≈ 3.4 hours. So: one real decode step
+for real shapes, full generation token-for-token on the tiny model (including preemption).
+
+**Why validate block ids in the launcher?** On a GPU an out-of-range index doesn't raise; it
+silently reads other memory. The check needs a device-to-host sync, so the hot path
+(`forward_paged`, which validated already) skips it with `validate=False`.
+
+**What's the batched CPU path's weakness?** Padding: every sequence is padded to the longest
+history, so one 2,000-token request makes fifteen 50-token ones compute 2,000 slots each. The
+kernel has no padding: each program loops over its own blocks.
+
+**Why is the batch-16 speedup 1.9× but end to end only 1.41×?** Many steps run fewer than 16
+requests (the win grows with batch size), and prompt chunks still use the loop.
+
+**Why did the profiler say the loop step took 2.8 s when it takes 416 ms?** Profiler overhead is
+per operator, and the loop step has 50,000 tiny operators. Use the profiler for *what runs and how
+often*, plain timing for *how long*.
+
+**How would you make the kernel faster for few, long requests?** Split each history across
+several programs and merge the partial `(m, l, acc)` triples with the same rescaling rule
+(flash-decoding / PagedAttention V2). One Qwen request launches only 2 programs today.
+
+**What would a GPU run show?** The batched path should gain more than on CPU (launch overhead is
+a bigger share), and the kernel should beat it when histories are long or uneven (no copy, no
+padding). Both predictions are written down with the procedure (docs/gpu.md).
+
+### Prefix caching *(Phase 6)*
+
+**What is prefix caching?** Reusing the keys and values that one request already computed for
+the start of its prompt in another request with the same start, so that prefix is never prefilled
+twice.
+
+**Why is it correct?** Causal attention: the K/V at position `p` depend only on tokens `0..p`.
+Same tokens from the very start, same model → identical K/V. Same text at a different position
+or after different text is *not* reusable (different context, different RoPE rotation).
+
+**Why hash blocks and not keep a token tree?** Blocks fit Phase 4: a hit is just putting an
+existing block id into the new request's table; the structure is a dictionary plus a counter per
+block. Cost: only full blocks share (up to 16 shared tokens recomputed with 16-token blocks). A radix
+tree (SGLang) matches per token and handles branching chats, but is more machinery.
+
+**Why a chained hash?** Each block's digest is `sha256(previous digest ‖ this block's tokens)`, so
+it identifies the whole prefix while hashing only one block of new data. Two identical blocks
+after different histories get different digests, as correctness requires.
+
+**Why SHA-256 and not Python's `hash`?** A collision hands one request another request's K/V:
+wrong answers, and on a shared server, one user's text affecting another's output. `hash` is 64
+bits, not collision-resistant against an adversary, and randomized per process. vLLM offers
+SHA-256 for the same reason. Cost: microseconds per block.
+
+**What happens to a block when its last user finishes?** Its count drops to 0 and it joins the
+free queue *still holding its digest*. A later request with that prefix revives it; if memory is
+needed first, `allocate` takes it and only then forgets the digest. So cached blocks are free
+memory: caching never reduces how many requests fit.
+
+**What's the eviction order?** The free queue is FIFO (least recently released first), and a
+finished request's blocks are released in reverse, so its answer blocks go before its
+system-prompt blocks.
+
+**Why can't a request hit its whole prompt?** The model must run on the last prompt token to get
+the logits for the first new token. Capping hits at `(known − 1) // block_size` blocks also
+guarantees a request never writes into a shared block.
+
+**Why does registration wait a step?** Tokens are marked "computed" when the scheduler hands out
+a chunk, before the forward pass writes them. Registering at the next `schedule()` guarantees any
+shared block was written in an earlier step. (Our forward pass writes before reading, so a
+same-step hit would have worked here, but the scheduler shouldn't depend on that.) The cost shows
+in the data: 22, not 23, requests hit when all arrived together.
+
+**What changed in the forward pass's validation?** Phase 4 rejected any block in two tables. Now
+sharing is fine for blocks nobody writes this step; a block being written must appear in no other
+chunk's table.
+
+**Does preemption still work?** Yes, and it gets cheaper: a preempted request registers its
+completed blocks before releasing them, so on re-admission its old blocks are often still cached.
+Liveness is unchanged (the oldest request's table never repeats a block, so Phase 4's argument
+holds). The first review round blocked the merge because tests never combined caching with
+preemption; the fix added tests that force it, and the second reviewer ran 3,200 random
+simulations (~12,000 preemptions) without a violation.
+
+**What did it buy?** With a 320-token system prompt: 86% of prompt compute skipped, mean time to
+first token 18.4 s → 4.5 s (all at once) and 1.6 s → 0.3 s (staggered), identical outputs. With
+almost nothing shared, no measurable cost.
+
+**Are there security concerns?** A timing side channel: a hit makes the first token come faster,
+so a tenant could probe whether some prefix was recently sent by someone else. vLLM supports a
+per-tenant cache salt in the hash. Here one engine is one trust domain.
+
+**How do clients see it?** `usage.prompt_tokens_details.cached_tokens`, the same field OpenAI's
+API uses (hosted APIs bill cached tokens at a discount because they're cheaper to serve).
+
+**What would you add?** Cache-aware scheduling (group waiting requests by shared prefix), admitting
+one request per new prefix per step to avoid same-step misses, offloading evicted blocks to CPU
+memory, and a cache salt for multi-tenant use.
+
+### Comparing with Hugging Face *(Phase 7)*
+
+**What did you compare, and what didn't you?** Hugging Face `transformers` (one at a time and as a
+static batch) vs minivllm (one at a time and the engine), same process, same machine. Not vLLM:
+it needs Linux and a GPU, which this laptop lacks; the exact procedure is written down.
+
+**What makes the comparison fair?** Same weights, fp32, threads, prompts and chat template; greedy
+decoding, same stop tokens, outputs cut at the first stop; setup excluded for everyone; warm-ups;
+two passes in alternating order, averaged.
+
+**What was the trap?** Qwen's `generation_config.json` turns on sampling (temperature 0.7, top-p,
+top-k) and a repetition penalty of 1.1, and HF's `generate()` uses it by default. The baseline
+overrides every field, and a test with a tiny model whose config turns them on proves HF still
+matches minivllm token for token.
+
+**Why left padding for the static batch?** Generation continues from the last position of each
+row; right padding would make short prompts continue from pad tokens.
+
+**What are the results?** Identical 3,700 tokens across all four systems. One at a time: 1.02×
+(a tie). Engine 4.56× faster than one at a time; HF's static batch 4.40×. Mean finish: engine
+31 s vs 56 s for the static batch.
+
+**Why only a tie one at a time?** Both read 2 GB of weights per token; that's the floor. There is
+nothing left to win in single-request code without lower precision or a different device.
+
+**Why does the engine finish requests sooner at similar throughput?** A static batch ends only
+when the longest answer ends; continuous batching lets each request leave when done and (with
+arrivals over time) join without waiting for a batch.
+
+**What caveats do you state?** HF ran 24 at once vs our 16-seat cap (favors HF on throughput);
+HF uses fused SDPA attention; static batching only works if everyone arrives together (best case
+for it); one CPU, fp32, two passes.
+
+**What would you expect against vLLM on a GPU?** vLLM wins clearly (CUDA graphs, fused kernels,
+years of tuning; both in fp32 so precision isn't the difference). The useful result is where: TTFT under load measures scheduling; time per
+output token measures kernels.
 
 ### Serving
 
@@ -428,11 +678,11 @@ Poisson-arrival run for the server too.
 
 | vLLM feature | What it does | This project |
 |---|---|---|
-| PagedAttention | KV cache in fixed-size blocks allocated on demand, with a block table per request; near-zero waste | Phase 4 done (block pool + tables; attention via a gather copy, not a kernel) |
-| Fused attention kernels | One kernel handles all requests' attention (FlashAttention-style tiling, online softmax) | Phase 5 (Triton) |
-| Prefix caching | Reuse KV blocks of shared prompt prefixes (system prompts) | Phase 6 |
+| PagedAttention | KV cache in fixed-size blocks allocated on demand, with a block table per request; near-zero waste | Phase 4 done (block pool + tables) |
+| Paged decode attention kernel | Reads K/V blocks where they live, online softmax, GQA-aware; V2 splits long histories | Phase 5 done: Triton kernel (one program per sequence and KV head, no split), proven in the interpreter; GPU timing pending. CPU uses a batched gather |
+| Prefill attention kernels | FlashAttention-style tiles over paged caches | Not done: prompt chunks gather and use plain PyTorch |
+| Prefix caching | Reuse KV blocks of shared prompt prefixes (system prompts) | Phase 6 done: same design (chained hash per full block, refcounts, free-queue eviction); off by default here, on in vLLM |
 | Preemption | Recompute or swap requests out when memory runs out | Phase 4: recompute, youngest first |
-| In-place paged attention kernel | Reads K/V blocks where they live; no gather copy | Phase 5 (Triton) |
 | CUDA graphs | Record a decode step once, replay it, removing per-kernel launch overhead | Future (GPU) |
 | Quantization, tensor parallelism, speculative decoding | Smaller weights; multi-GPU; draft-and-verify to emit several tokens per step | Out of scope |
 
@@ -440,11 +690,14 @@ Poisson-arrival run for the server too.
 
 ## 13.6 Limitations to state before they're asked
 
-- CPU fp32 only so far; no GPU numbers; no bf16.
-- Paged attention gathers each history into a copy every step (~6% of a batch-16 step here).
-- Per-request attention loop costs half of a batch-16 step.
+- CPU fp32 only so far; no GPU numbers; no bf16. The Triton kernel is proven correct in the
+  interpreter but has never been timed on a GPU; no vLLM numbers yet (procedure in docs/gpu.md).
+- On CPU the batched decode path still copies (gathers) histories and pads to the longest one.
+- Prompt chunks still use the per-request gather + attention loop (no paged prefill kernel).
 - FCFS only; no priorities; preemption is recompute-only, youngest first, no watermark.
-- Shared prompt prefixes recomputed per request.
+- Prefix caching shares only full blocks, loses hits for identical prompts admitted in the same
+  step, has no cache-aware scheduling, and is off by default.
+- The HF comparison is one machine, two passes, and HF's batch was larger than our seat cap.
 - No chat endpoint (send ChatML text to `/v1/completions`), no auth or rate limiting.
 - Benchmarks are laptop runs: wall-clock speed varies up to 2× between runs, so conclusions use
   deterministic counts and within-run ratios; the load generator shares the CPU with the server.
@@ -456,3 +709,5 @@ Poisson-arrival run for the server too.
   overhead?"
 - "How often do you preempt in production, and do you recompute or swap?"
 - "How do you validate numerical correctness when you change kernels or precision?"
+- "How much of your traffic shares prefixes, and do you schedule with the cache in mind?"
+- "Do you write kernels in Triton, CUDA, or rely on FlashAttention/FlashInfer?"

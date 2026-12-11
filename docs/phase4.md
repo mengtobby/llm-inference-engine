@@ -189,7 +189,7 @@ uv run python benchmarks/run_phase4.py --threads 8
 
 ## Part 7: Likely interview questions
 
-See [Chapter 10, "Paged KV cache"](lesson/10-interview-prep.md) for ~20 questions with answers.
+See [Chapter 13, "Paged KV cache"](lesson/13-interview-prep.md) for ~20 questions with answers.
 The five most likely:
 
 1. **Why page the KV cache?** Contiguous worst-case caches leave memory empty (half of it here), and

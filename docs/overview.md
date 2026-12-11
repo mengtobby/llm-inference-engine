@@ -1,7 +1,9 @@
-# How the whole engine fits together (Phases 1–4)
+# How the whole engine fits together (Phases 1–7)
 
 This is the map. Each phase has its own detailed explainer ([Phase 1](phase1.md),
-[Phase 2](phase2.md), [Phase 3](phase3.md), [Phase 4](phase4.md)); this page shows how the pieces connect, by following
+[Phase 2](phase2.md), [Phase 3](phase3.md), [Phase 4](phase4.md), [Phase 5](phase5.md),
+[Phase 6](phase6.md), [Phase 7](phase7.md)); the whole project as one report is
+[report.md](report.md). This page shows how the pieces connect, by following
 one request from the moment someone sends it to the moment the last word comes back. For the full
 course (theory, code walkthroughs, exercises, interview preparation), see
 [docs/lesson/](lesson/README.md).
@@ -28,7 +30,7 @@ Three words used everywhere:
 
 ---
 
-## 2. The four phases, as four layers of one building
+## 2. The seven phases, as layers of one building
 
 | Phase | Question it answers | Analogy | Main files |
 |---|---|---|---|
@@ -36,12 +38,18 @@ Three words used everywhere:
 | 2. KV cache + sampling | "How do I write a whole answer for one person without redoing work?" | The cook's **notepad** (remember what's already done) and **dice** (choose a dish) | `kv_cache.py`, `sampling.py`, `generation.py`, `generate.py` |
 | 3. Continuous batching + server | "How do I serve many people at once?" | The **restaurant**: a front desk, a host deciding who sits where, and a cook who makes many plates per trip | `batch_model.py`, `scheduler.py`, `engine.py`, `server.py`, `loadgen.py` |
 | 4. Paged KV cache | "How do I fit more people into the same memory?" | **One shared notebook**: each diner takes a page at a time from anywhere in it and keeps an index card of their pages, instead of reserving a whole stack of pages up front | `block_manager.py`, `paged_cache.py`, `paged_model.py`, changes in `scheduler.py` and `engine.py` |
+| 5. Faster attention | "How do I stop doing attention one person at a time?" | **One trip to the shelf**: instead of fetching each diner's pages separately, fetch everyone's at once (CPU), or read them where they lie without photocopying (GPU kernel) | `decode_attention.py`, `kernels/paged_attention.py`, `decode_bench.py`, changes in `paged_model.py` |
+| 6. Prefix caching | "Why redo work another person already did?" | **A shared recipe card**: if your order starts exactly like an earlier one, reuse the pages already written for that part | `prefix_cache.py`, changes in `scheduler.py`, `paged_model.py`, `engine.py`, `server.py` |
+| 7. Comparison | "Is it right, and how does it stack up?" | **A blind taste test** against the standard kitchen (Hugging Face) | `compare_bench.py`, `benchmarks/hf_baseline.py`, `benchmarks/make_plots.py` |
 
 Each layer uses the one below it without changing it. Phase 3 never edits the Phase 1 math or
 the Phase 2 cache; it calls them. Phase 4 swaps *where* the cache lives (one shared pool instead
-of one buffer per request) but calls the same Phase 1 attention. And each layer is tested against
-the one below: Phase 1 is checked against Hugging Face (the reference implementation), Phase 2
-against Phase 1, Phase 3 against Phase 2, Phase 4 against Phases 3 and 2.
+of one buffer per request) but calls the same Phase 1 attention. Phase 5 changes *how* attention
+reads the pool, Phase 6 lets requests *share* blocks, and Phase 7 only measures. And each layer is
+tested against the one below: Phase 1 is checked against Hugging Face (the reference
+implementation), Phase 2 against Phase 1, Phase 3 against Phase 2, Phase 4 against Phases 3 and 2,
+Phase 5 against Phase 4, Phase 6 against caching off, and Phase 7 checks the whole engine against
+Hugging Face directly.
 
 ---
 
@@ -92,7 +100,13 @@ requests. Before each step, the scheduler decides what goes in:
    freed, it goes back to the front of the line keeping the text it has written, and later its
    cache is recomputed in one pass. (Phase 3 instead reserved every request's worst case, prompt +
    max tokens − 1 slots, up front; that rule is still available as a switch for comparison.)
-4. **Long prompts are split ("chunked prefill")**: if a newcomer's prompt is longer than the
+4. **Shared prompt starts are reused (Phase 6, `prefix_cache.py`, if enabled)**: before a
+   newcomer's prompt is computed, the scheduler fingerprints each full 16-token block of it (a
+   chained SHA-256 hash: each block's fingerprint covers all the text before it too) and looks the
+   fingerprints up. Blocks another request already computed (a shared system prompt, say) go
+   straight into the newcomer's block table, counted as shared, and only the rest of the prompt is
+   computed. Blocks keep their contents after their last user finishes, until the memory is needed.
+5. **Long prompts are split ("chunked prefill")**: if a newcomer's prompt is longer than the
    token budget left, only part of it goes this step, the rest next step. This stops one huge
    prompt from freezing everyone else's answers.
 
@@ -125,16 +139,27 @@ each token on its own, as one row of numbers:
 | Final norm + lm_head (→ logits) | No | Only the rows that need a new token |
 
 So the batch is just all the tokens glued into one list (a **flattened** or "ragged" batch, no
-padding). Everything runs once over the whole list, except attention, which loops over the
-requests. For each request, attention:
+padding). Everything runs once over the whole list, except attention. Up to Phase 4, attention
+looped over the requests. For each request, it:
 
 1. Writes that request's new **keys** and **values** into the shared pool, at the slots its block
    table points to (all requests' writes happen together in one operation).
 2. Collects ("gathers") that request's whole history from its blocks into one contiguous copy, and
    lets its new tokens look at it.
 
-The Phase 1 attention function is then called exactly as before. No two requests share a block,
-so one request's writes never touch another's history. (In Phase 3, `batch_model.py`, each request
+The Phase 1 attention function is then called exactly as before. A block may be shared between
+requests only if nobody writes it in this step (Phase 6), so one request's writes never touch
+another's history.
+
+**Phase 5 changed the decode part of this.** Requests that are mid-answer contribute exactly one
+token each ("decode rows"). Instead of one gather and one attention call per request per layer,
+all decode rows now go through **one** batched path: either one gather of every history plus
+batched `einsum`s (`decode_attention.py`, the default on every device), or, when chosen with
+`--attention triton` (meant for GPUs), one Triton **kernel** that walks each request's block
+table and reads its keys and values directly from the pool, with no copy
+(`kernels/paged_attention.py`). Prompt chunks (several new tokens) still use the per-request loop.
+
+(In Phase 3, `batch_model.py`, each request
 had its own private Phase 2 `KVCache` instead of a block table; that version is kept as the
 reference the paged version is tested against.)
 
@@ -187,6 +212,11 @@ forward_paged, per layer (×24):
 the pool:  block 0 | block 1 | block 2 | block 3 | block 4 | ...     A's table (0, 3)   B's table (4, 1)
 ```
 
+The picture shows Phase 4's per-request attention, which prompt chunks still use. Since Phase 5,
+all decode rows (one new token per request) skip the per-request branches: one batched path (the
+default) or one Triton kernel launch (if chosen) covers them all. With prefix caching (Phase 6), two tables may point at
+the same block, e.g. a shared system prompt.
+
 ---
 
 ## 5. What each phase measured, and why the next phase exists
@@ -199,7 +229,9 @@ Every phase ends by measuring, and each measurement exposes the problem the next
 | 2 | With a KV cache, each new token costs a flat ~62 ms; up to 14.9× faster whole requests at 512-token prompts. | One person at a time: the machine reads 2 GB of weights to make *one* token. |
 | 3 | Batching 16 requests: 3.7× the output tokens/s of one-at-a-time (16.6 → 61.9); through the server with 16 users 3.5×, but each user's words arrive 3.8× slower. Continuous beats static by 1.2× on mixed lengths. Answers identical to Phase 2. | Worst-case cache reservations leave ~20% of reserved memory empty, limiting how many people fit; and half of each batch-16 step is a per-request attention loop. |
 | 4 | Paged KV cache, same 24 chat questions and same memory: requests running per step 4.7 → 8.2, steps needed 776 → 446, memory actually used 50% → 95% of what is held, 1.3–1.5× tokens/s. Half the memory on demand still beat the full memory reserved. Answers identical to Phase 2, including after preemption. | The per-request attention loop is still there, and now each request's history is copied out of the pool every step: exactly what one GPU kernel that reads the blocks directly removes. |
-| 5 (later) | One GPU attention kernel for all requests at once, replacing the per-request loop. | |
+| 5 | Batched decode attention: a batch-16 decode step 1.9× faster (median of paired ratios; median times 416 → 247 ms), the whole chat workload 1.41× faster, operator calls per step 50,264 → 8,392. The Triton kernel matches the reference at Qwen's real shapes in Triton's interpreter (GPU speed pending). | What's left of a decode step is the weight multiplies. But every request still recomputes prompt text others already sent (system prompts). |
+| 6 | Prefix caching, 320-token shared system prompt: prompt compute −86%, mean time to first token 18.4 → 4.5 s (all at once) and 1.6 → 0.3 s (staggered). Identical answers. | Everything so far is compared with itself. How does it compare with the standard library? |
+| 7 | Against Hugging Face, 24 chat requests: identical 3,700 tokens in all four systems; one at a time a tie (1.02×); engine 4.56× HF one at a time; mean finish 31 s vs 56 s for HF's static batch. | What remains needs a GPU: kernel timing and vLLM ([gpu.md](gpu.md)). |
 
 ---
 
@@ -219,15 +251,23 @@ src/minivllm/
   generate.py      Phase 2  command-line demo (`python -m minivllm.generate "..."`)
   benchmark.py     Phase 2  timing helpers
   batch_model.py   Phase 3  forward_batch: many requests in one pass (now the test reference)
-  scheduler.py     Phase 3+4 who runs each step, which blocks, preemption (pure bookkeeping)
-  engine.py        Phase 3+4 the step loop: scheduler + forward_paged + sampling
-  server.py        Phase 3  HTTP server + AsyncEngine (`python -m minivllm.server`)
+  scheduler.py     Phase 3,4,6 who runs each step, which blocks, preemption, prefix lookup
+  engine.py        Phase 3-6 the step loop: scheduler + forward_paged + sampling
+  server.py        Phase 3-6 HTTP server + AsyncEngine (`python -m minivllm.server`)
   loadgen.py       Phase 3  fake users that measure the server (`python -m minivllm.loadgen`)
   serving_bench.py Phase 3  engine-only batching benchmarks
   block_manager.py Phase 4  hands out block numbers (free list)
   paged_cache.py   Phase 4  the shared key/value pool: slot arithmetic, write, gather
-  paged_model.py   Phase 4  forward_paged: many requests in one pass over the pool
+  paged_model.py   Phase 4-6 forward_paged: many requests in one pass over the pool
   paging_bench.py  Phase 4  reserve vs on-demand, block sizes, gather cost
+  decode_attention.py Phase 5 batched decode attention for all requests at once (CPU default)
+  kernels/paged_attention.py Phase 5 the Triton kernel (reads blocks in place; interpreter on CPU)
+  decode_bench.py  Phase 5  decode-step timing, end to end per backend, profile
+  prefix_cache.py  Phase 6  chained block hashes + reference-counted, evictable block cache
+  prefix_bench.py  Phase 6  caching off vs on
+  compare_bench.py Phase 7  minivllm side of the HF comparison; agreement and summary
+benchmarks/hf_baseline.py Phase 7  Hugging Face one at a time and static batch
+benchmarks/make_plots.py  Phase 7  charts from saved results
 tests/             one test file per module; *_parity files compare against a reference
 benchmarks/        scripts that produce benchmarks/results/phase*.{json,md}
 DECISIONS.md       every design choice with alternatives and reasons (D-001 ...)
@@ -251,8 +291,16 @@ already trusted:
 4. **Phase 4 vs Phases 3 and 2**: the paged forward pass gives the same logits as Phase 3's
    (with deliberately scattered block tables), and the engine on the paged pool, even when
    requests are preempted and recomputed, gives exactly the same tokens as Phase 2.
+5. **Phase 5 vs Phase 4**: the batched path and the Triton kernel give the same attention as the
+   per-request loop (within 1e-5), and the engine with either gives the same tokens as Phase 2.
+   Deliberately broken kernels (no rescale; ignoring the block table) are caught by the tests.
+6. **Phase 6 vs caching off**: with shared blocks, every request's tokens equal Phase 2's, also
+   when requests are preempted and come back.
+7. **Phase 7 vs Hugging Face, end to end**: the whole engine and HF's own `generate()` produce the
+   same 3,700 tokens on 24 real chat requests.
 
-Because of the chain, a Phase 4 answer matching Phase 2 means it also matches Hugging Face.
+Because of the chain, every answer is transitively Hugging Face's answer, and Phase 7 checks it
+directly.
 
 One honest caveat, true for real engines too: when tokens are batched, the computer adds up the
 same numbers in a slightly different order, and computer arithmetic gives last-digit differences

@@ -53,8 +53,9 @@ should beat `batched` once histories are long or uneven (no padded copy), and bo
 Both servers speak the same OpenAI-style API, so `minivllm.loadgen` can drive either one.
 
 ```bash
-# Terminal 1: minivllm
-uv run python -m minivllm.server --device cuda --port 8000 --enable-prefix-caching
+# Terminal 1: minivllm. Run the load once with each attention backend: drop --attention for
+# the default (batched), keep it for the Triton kernel.
+uv run python -m minivllm.server --device cuda --port 8000 --enable-prefix-caching --attention triton
 
 # Terminal 2: vLLM (install it in its own environment: it pins its own torch)
 pip install vllm
