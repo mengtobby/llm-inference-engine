@@ -7,7 +7,8 @@ first time it appears, and again in the [glossary](glossary.md).
 
 ## How to use it
 
-Read the chapters in order. Each one builds on the one before. After each chapter, do its
+For the shortest route through everything (including which files you can skip), see
+[START_HERE.md](../../START_HERE.md). Read the chapters in order. Each one builds on the one before. After each chapter, do its
 "Check yourself" questions *without looking*, then check the answers at the bottom. If you can
 answer them all out loud, you own that chapter.
 

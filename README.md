@@ -10,6 +10,9 @@ and at the end the whole engine reproduces Hugging Face's output token for token
 
 Model: **Qwen2.5-0.5B-Instruct** (494M parameters). Package: `minivllm`.
 
+**New here? Read [START_HERE.md](START_HERE.md)**: the project in one page, and exactly which
+files to read in which order.
+
 ## Results (laptop CPU, fp32)
 
 | Phase | What it adds | Result |
