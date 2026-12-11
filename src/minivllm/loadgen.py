@@ -105,7 +105,7 @@ def make_prompts(num: int, prompt_len: int, vocab_size: int, seed: int) -> list[
 
 
 async def _request(
-    client: httpx.AsyncClient, url: str, prompt: list[int], count: int
+    client: httpx.AsyncClient, url: str, prompt: list[int], count: int, model: str | None = None
 ) -> RequestRecord:
     start = time.perf_counter()
     times: list[float] = []
@@ -120,6 +120,8 @@ async def _request(
             "stream": True,
             "stream_options": {"include_usage": True},
         }
+        if model is not None:
+            body["model"] = model  # other servers (e.g. vLLM) may require the served model name
         async with client.stream(
             "POST", url.rstrip("/") + "/v1/completions", json=body
         ) as response:
@@ -170,6 +172,7 @@ async def run_load(
     seed: int = 0,
     vocab_size: int = ORDINARY_VOCAB_SIZE,
     client: httpx.AsyncClient | None = None,
+    model: str | None = None,
 ) -> tuple[list[RequestRecord], float]:
     """Send closed-loop or Poisson-arrival streaming requests."""
     if (concurrency is None) == (rate is None):
@@ -183,8 +186,8 @@ async def run_load(
     prompts = make_prompts(num_requests, prompt_len, vocab_size, seed)
     if client is None:
         async with httpx.AsyncClient(timeout=None) as owned:
-            return await _run(owned, url, prompts, max_tokens, concurrency, rate, seed)
-    return await _run(client, url, prompts, max_tokens, concurrency, rate, seed)
+            return await _run(owned, url, prompts, max_tokens, concurrency, rate, seed, model)
+    return await _run(client, url, prompts, max_tokens, concurrency, rate, seed, model)
 
 
 async def _run(
@@ -195,6 +198,7 @@ async def _run(
     concurrency: int | None,
     rate: float | None,
     seed: int,
+    model: str | None = None,
 ) -> tuple[list[RequestRecord], float]:
     """Closed loop: a semaphore keeps `concurrency` in flight. Open loop: exponential gaps."""
     start = time.perf_counter()
@@ -203,7 +207,7 @@ async def _run(
 
     async def send(prompt: list[int]) -> RequestRecord:
         async with semaphore:
-            return await _request(client, url, prompt, count)
+            return await _request(client, url, prompt, count, model)
 
     tasks = []
     for index, prompt in enumerate(prompts):
@@ -231,6 +235,7 @@ def main(argv: list[str] | None = None) -> int:
     group.add_argument("--rate", type=float)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--vocab-size", type=int, default=ORDINARY_VOCAB_SIZE)
+    parser.add_argument("--model", help="model name to send (some servers require it)")
     args = parser.parse_args(argv)
     records, duration = asyncio.run(
         run_load(
@@ -242,6 +247,7 @@ def main(argv: list[str] | None = None) -> int:
             args.rate,
             args.seed,
             args.vocab_size,
+            model=args.model,
         )
     )
     print(json.dumps(summary_to_dict(summarize(records, duration)), indent=2))

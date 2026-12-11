@@ -1,9 +1,12 @@
 import pytest
+import torch
 from prompts import ALL_PROMPTS
 
 from minivllm.block_manager import blocks_needed
 from minivllm.engine import LLMEngine, drain
 from minivllm.generation import generate
+from minivllm.paged_cache import allocate_paged_cache
+from minivllm.paged_model import PagedChunk, forward_paged
 from minivllm.scheduler import SchedulerConfig
 
 pytestmark = pytest.mark.model
@@ -19,13 +22,37 @@ def expectations(tokenizer, qwen_weights, qwen_config, stop_ids):
     return prompts, expected
 
 
-@pytest.mark.parametrize("attention", ["batched", "triton"])
-def test_batched_qwen_parity(expectations, qwen_weights, qwen_config, stop_ids, attention):
+def test_batched_qwen_parity(expectations, qwen_weights, qwen_config, stop_ids):
     prompts, expected = expectations
-    engine = LLMEngine(qwen_weights, qwen_config, stop_ids=stop_ids, attention=attention)
+    engine = LLMEngine(qwen_weights, qwen_config, stop_ids=stop_ids, attention="batched")
     for name, ids in prompts.items():
         engine.add_request(ids, 24, request_id=name)
     assert drain(engine) == expected
+
+
+def test_triton_qwen_decode_step(expectations, qwen_weights, qwen_config):
+    """One real-model decode step, all 24 layers, through the Triton kernel vs the loop.
+
+    The interpreter needs ~20 s per kernel call at Qwen's size, so full generation with Triton
+    is tested on the tiny model; here two real prompts check the kernel at real shapes.
+    """
+    prompts, _ = expectations
+    ids = list(prompts.values())[:2]
+    tables, start = [], 0
+    for prompt in ids:
+        count = blocks_needed(len(prompt) + 1, 16)
+        tables.append(tuple(range(start, start + count))[::-1])
+        start += count
+    pool = allocate_paged_cache(qwen_config, start, 16)
+    prefill = [PagedChunk(tuple(p), 0, t, True) for p, t in zip(ids, tables, strict=True)]
+    nxt = forward_paged(qwen_weights, qwen_config, pool, prefill).argmax(-1).tolist()
+    step = [
+        PagedChunk((token,), len(p), t, True) for token, p, t in zip(nxt, ids, tables, strict=True)
+    ]
+    expected = forward_paged(qwen_weights, qwen_config, pool, step, attention="loop")
+    actual = forward_paged(qwen_weights, qwen_config, pool, step, attention="triton")
+    torch.testing.assert_close(actual, expected, atol=1e-3, rtol=1e-4)
+    assert actual.argmax(-1).tolist() == expected.argmax(-1).tolist()
 
 
 def test_preempted_qwen_parity(expectations, qwen_weights, qwen_config, stop_ids):

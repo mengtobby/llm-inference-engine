@@ -867,8 +867,12 @@ proven against Phase 3, 2, 1 and Hugging Face.
 2. Launcher validation errors (non-power-of-two sizes, shape and dtype mismatches).
 3. `forward_paged` with each backend = the loop backend on mixed batches (prompt chunks + decode
    rows), and the engine with each backend = Phase 2 `generate`, including under preemption.
-4. Real model (`model` mark): the five standard prompts through the engine with `batched` and
-   with `triton` (interpreter) = Phase 2 greedy.
+4. Real model (`model` mark): the five standard prompts through the engine with `batched` =
+   Phase 2 greedy. For `triton`: one decode step through all 24 layers for two real prompts,
+   logits equal to `loop` within 1e-3 and the same next tokens. (Revised after measuring: one
+   interpreted kernel call at Qwen's size takes ~21 s on this laptop, so full 24-token generation
+   for five prompts would take ~3.5 hours. Full generation with `triton` is still checked token
+   for token on the tiny model, including under preemption.)
 5. Two deliberate mutations, run once by hand and recorded: skipping the online-softmax rescale,
    and ignoring the block table (reading block `i` instead of `table[i]`). Both must fail tests 1.
 

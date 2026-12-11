@@ -1,4 +1,5 @@
 import asyncio
+import json
 
 import httpx
 import pytest
@@ -32,6 +33,22 @@ def test_http_error():
         assert all(r.error for r in records)
 
     asyncio.run(run())
+
+
+def test_model_name_is_sent_only_when_given():
+    bodies = []
+
+    def handler(request):
+        bodies.append(json.loads(request.content))
+        return httpx.Response(200, text="data: [DONE]\n\n")
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            await run_load("http://test", 1, 2, 3, concurrency=1, client=client)
+            await run_load("http://test", 1, 2, 3, concurrency=1, client=client, model="m")
+
+    asyncio.run(run())
+    assert "model" not in bodies[0] and bodies[1]["model"] == "m"
 
 
 def test_error_event_mid_stream_is_an_error():
